@@ -490,7 +490,7 @@ type JPCEntry struct {
 
 func NewJPCMap2(cType CollectionSource, desc string) *JPCMap2 {
 	m := &JPCMap2{
-		store: make(map[int][]JPCEntry, 1000),
+		store: make(map[int][]JPCEntry),
 	}
 	if collectStats {
 		m.stats = &JStatRec{

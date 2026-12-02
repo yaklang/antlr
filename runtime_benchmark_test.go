@@ -196,3 +196,32 @@ func BenchmarkATNConfigCopy(b *testing.B) {
 		b.Fatal("incorrect copied state")
 	}
 }
+
+var benchmarkMergeCache *JPCMap2
+
+func BenchmarkMergeCacheOccupancy(b *testing.B) {
+	for _, entries := range []int{0, 8, 1024, 4096} {
+		b.Run(strconv.Itoa(entries), func(b *testing.B) {
+			root := BasePredictionContextEMPTY
+			right := NewBaseSingletonPredictionContext(root, 5000)
+			keys := make([]*PredictionContext, entries)
+			for i := range keys {
+				keys[i] = NewBaseSingletonPredictionContext(root, 1+i)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				cache := NewJPCMap2(ReachSetCollection, "prediction")
+				for _, left := range keys {
+					cache.Put(left, right, left)
+				}
+				for _, left := range keys {
+					if value, found := cache.Get(left, right); !found || value != left {
+						b.Fatalf("lost context with return state %d", left.returnState)
+					}
+				}
+				benchmarkMergeCache = cache
+			}
+		})
+	}
+}
