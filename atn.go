@@ -81,6 +81,9 @@ func (a *ATN) NextTokensInContext(s ATNState, ctx RuleContext) *IntervalSet {
 // in state s and staying in same rule. [antlr.Token.EPSILON] is in set if we reach end of
 // rule.
 func (a *ATN) NextTokensNoContext(s ATNState) *IntervalSet {
+	if iset := s.GetNextTokenWithinRule(); iset != nil {
+		return iset
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	iset := s.GetNextTokenWithinRule()

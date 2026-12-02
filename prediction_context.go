@@ -7,6 +7,7 @@ package antlr
 import (
 	"fmt"
 	"strconv"
+	"unsafe"
 )
 
 var _emptyPredictionContextHash int
@@ -113,63 +114,110 @@ func (p *PredictionContext) Hash() int {
 	return p.cachedHash
 }
 
+type pcEqPair struct {
+	a, b *PredictionContext
+}
+
+func pcMemoSlot(a, b *PredictionContext) uint {
+	pa := uintptr(unsafe.Pointer(a))
+	pb := uintptr(unsafe.Pointer(b))
+	if pa > pb {
+		pa, pb = pb, pa
+	}
+	h := pa*0x9e3779b97f4a7c15 ^ pb*0xbf58476d1ce4e5b9
+	return uint((h ^ (h >> 16)) & 127)
+}
+
 func (p *PredictionContext) Equals(other Collectable[*PredictionContext]) bool {
 	if p == other {
 		return true
 	}
-	switch p.pcType {
-	case PredictionContextEmpty:
-		otherP := other.(*PredictionContext)
-		return other == nil || otherP == nil || otherP.isEmpty()
-	case PredictionContextSingleton:
-		return p.SingletonEquals(other)
-	case PredictionContextArray:
-		return p.ArrayEquals(other)
+	otherP, ok := other.(*PredictionContext)
+	if !ok {
+		return false
 	}
-	return false
+	var memo [128]pcEqPair
+	return pcEquals(p, otherP, &memo)
 }
 
 func (p *PredictionContext) ArrayEquals(o Collectable[*PredictionContext]) bool {
 	if o == nil {
 		return false
 	}
-	other := o.(*PredictionContext)
-	if other == nil || other.pcType != PredictionContextArray {
+	other, ok := o.(*PredictionContext)
+	if !ok || other == nil || p.pcType != PredictionContextArray || other.pcType != PredictionContextArray {
 		return false
 	}
-	if p.cachedHash != other.Hash() {
-		return false // can't be same if hash is different
-	}
-
-	// Must compare the actual array elements and not just the array address
-	//
-	return intSlicesEqual(p.returnStates, other.returnStates) &&
-		pcSliceEqual(p.parents, other.parents)
+	var memo [128]pcEqPair
+	return pcEquals(p, other, &memo)
 }
 
 func (p *PredictionContext) SingletonEquals(other Collectable[*PredictionContext]) bool {
-	if other == nil {
+	if o, ok := other.(*PredictionContext); ok {
+		var memo [128]pcEqPair
+		if p.pcType != PredictionContextSingleton || o == nil || o.pcType != PredictionContextSingleton {
+			return false
+		}
+		return pcEquals(p, o, &memo)
+	}
+	return false
+}
+
+func pcEquals(a, b *PredictionContext, memo *[128]pcEqPair) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
 		return false
 	}
-	otherP := other.(*PredictionContext)
-	if otherP == nil || otherP.pcType != PredictionContextSingleton {
+	if a.pcType == PredictionContextEmpty {
+		return b.isEmpty()
+	}
+	if b.pcType == PredictionContextEmpty {
+		return a.isEmpty()
+	}
+	if a.cachedHash != b.cachedHash || a.pcType != b.pcType {
 		return false
 	}
-
-	if p.cachedHash != otherP.Hash() {
-		return false // Can't be same if hash is different
+	var slot uint
+	if memo != nil {
+		pa, pb := a, b
+		if uintptr(unsafe.Pointer(pa)) > uintptr(unsafe.Pointer(pb)) {
+			pa, pb = pb, pa
+		}
+		slot = pcMemoSlot(pa, pb)
+		if e := memo[slot]; e.a == pa && e.b == pb {
+			return true
+		}
 	}
 
-	if p.returnState != otherP.getReturnState(0) {
-		return false
+	var eq bool
+	switch a.pcType {
+	case PredictionContextSingleton:
+		if a.returnState != b.returnState {
+			return false
+		}
+		eq = pcEquals(a.parentCtx, b.parentCtx, memo)
+	case PredictionContextArray:
+		if !intSlicesEqual(a.returnStates, b.returnStates) || len(a.parents) != len(b.parents) {
+			return false
+		}
+		eq = true
+		for i := range a.parents {
+			if !pcEquals(a.parents[i], b.parents[i], memo) {
+				eq = false
+				break
+			}
+		}
 	}
-
-	// Both parents must be nil if one is
-	if p.parentCtx == nil {
-		return otherP.parentCtx == nil
+	if eq && memo != nil {
+		pa, pb := a, b
+		if uintptr(unsafe.Pointer(pa)) > uintptr(unsafe.Pointer(pb)) {
+			pa, pb = pb, pa
+		}
+		memo[slot] = pcEqPair{a: pa, b: pb}
 	}
-
-	return p.parentCtx.Equals(otherP.parentCtx)
+	return eq
 }
 
 func (p *PredictionContext) GetParent(i int) *PredictionContext {
@@ -335,13 +383,7 @@ func merge(a, b *PredictionContext, rootIsWildcard bool, mergeCache *JPCMap2) *P
 		}
 	}
 
-	// Convert either Singleton or Empty to arrays, so that we can merge them
-	//
-	// yaklang perf: probe the cache with the *original* (stable) context pointers
-	// before convertToArray. convertToArray allocates a fresh array each call, so
-	// mergeArrays would key the cache on that fresh array and re-merge on every
-	// repeat. Only the array-merge path needs this; singleton+singleton is already
-	// cached inside mergeSingletons.
+	// Fast cache lookup on the caller's stable context pointers before slice view setup.
 	if mergeCache != nil {
 		if previous, present := mergeCache.Get(a, b); present {
 			return previous
@@ -350,9 +392,27 @@ func merge(a, b *PredictionContext, rootIsWildcard bool, mergeCache *JPCMap2) *P
 			return previous
 		}
 	}
-	ara := convertToArray(a)
-	arb := convertToArray(b)
-	M := mergeArrays(ara, arb, rootIsWildcard, mergeCache)
+	var saParents, sbParents [1]*PredictionContext
+	var saStates, sbStates [1]int
+	var aParents, bParents []*PredictionContext
+	var aStates, bStates []int
+	switch a.pcType {
+	case PredictionContextSingleton:
+		saParents[0] = a.parentCtx
+		saStates[0] = a.returnState
+		aParents, aStates = saParents[:], saStates[:]
+	case PredictionContextArray:
+		aParents, aStates = a.parents, a.returnStates
+	}
+	switch b.pcType {
+	case PredictionContextSingleton:
+		sbParents[0] = b.parentCtx
+		sbStates[0] = b.returnState
+		bParents, bStates = sbParents[:], sbStates[:]
+	case PredictionContextArray:
+		bParents, bStates = b.parents, b.returnStates
+	}
+	M := mergeArraysSlices(a, b, aParents, aStates, bParents, bStates, rootIsWildcard, mergeCache)
 	if mergeCache != nil {
 		mergeCache.Put(a, b, M)
 	}
@@ -424,17 +484,17 @@ func mergeSingletons(a, b *PredictionContext, rootIsWildcard bool, mergeCache *J
 		parent := merge(a.parentCtx, b.parentCtx, rootIsWildcard, mergeCache)
 		// if parent is same as existing a or b parent or reduced to a parent,
 		// return it
-		if parent.Equals(a.parentCtx) {
+		if parent == a.parentCtx || parent.Equals(a.parentCtx) {
 			return a // ax + bx = ax, if a=b
 		}
-		if parent.Equals(b.parentCtx) {
+		if parent == b.parentCtx || parent.Equals(b.parentCtx) {
 			return b // ax + bx = bx, if a=b
 		}
 		// else: ax + ay = a'[x,y]
 		// merge parents x and y, giving array node with x,y then remainders
 		// of those graphs. dup a, a' points at merged array.
 		// New joined parent so create a new singleton pointing to it, a'
-		spc := SingletonBasePredictionContextCreate(parent, a.returnState)
+		spc := mergeCache.getOrCreateSingleton(parent, a.returnState)
 		if mergeCache != nil {
 			mergeCache.Put(a, b, spc)
 		}
@@ -443,9 +503,7 @@ func mergeSingletons(a, b *PredictionContext, rootIsWildcard bool, mergeCache *J
 	// a != b payloads differ
 	// see if we can collapse parents due to $+x parents if local ctx
 	var singleParent *PredictionContext
-	if a.Equals(b) || (a.parentCtx != nil && a.parentCtx.Equals(b.parentCtx)) { // ax +
-		// bx =
-		// [a,b]x
+	if a.parentCtx != nil && (a.parentCtx == b.parentCtx || a.parentCtx.Equals(b.parentCtx)) { // ax + bx = [a,b]x
 		singleParent = a.parentCtx
 	}
 	if singleParent != nil { // parents are same
@@ -542,23 +600,6 @@ func mergeRoot(a, b *PredictionContext, rootIsWildcard bool) *PredictionContext 
 
 // Merge two {@link ArrayBasePredictionContext} instances.
 //
-// <p>Different tops, different parents.<br>
-// <embed src="images/ArrayMerge_DiffTopDiffPar.svg" type="image/svg+xml"/></p>
-//
-// <p>Shared top, same parents.<br>
-// <embed src="images/ArrayMerge_ShareTopSamePar.svg" type="image/svg+xml"/></p>
-//
-// <p>Shared top, different parents.<br>
-// <embed src="images/ArrayMerge_ShareTopDiffPar.svg" type="image/svg+xml"/></p>
-//
-// <p>Shared top, all shared parents.<br>
-// <embed src="images/ArrayMerge_ShareTopSharePar.svg"
-// type="image/svg+xml"/></p>
-//
-// <p>Equal tops, merge parents and reduce top to
-// {@link SingletonBasePredictionContext}.<br>
-// <embed src="images/ArrayMerge_EqualTop.svg" type="image/svg+xml"/></p>
-//
 //goland:noinspection GoBoolExpressions
 func mergeArrays(a, b *PredictionContext, rootIsWildcard bool, mergeCache *JPCMap2) *PredictionContext {
 	if mergeCache != nil {
@@ -577,100 +618,103 @@ func mergeArrays(a, b *PredictionContext, rootIsWildcard bool, mergeCache *JPCMa
 			return previous
 		}
 	}
+	M := mergeArraysSlices(a, b, a.parents, a.returnStates, b.parents, b.returnStates, rootIsWildcard, mergeCache)
+	if mergeCache != nil {
+		mergeCache.Put(a, b, M)
+	}
+	return M
+}
+
+func mergeArraysSlices(a, b *PredictionContext, aParents []*PredictionContext, aStates []int, bParents []*PredictionContext, bStates []int, rootIsWildcard bool, mergeCache *JPCMap2) *PredictionContext {
 	// merge sorted payloads a + b => M
+	total := len(aStates) + len(bStates)
+	var statesBuf [16]int
+	var parentsBuf [16]*PredictionContext
+	var mergedReturnStates []int
+	var mergedParents []*PredictionContext
+	stackBacked := total <= len(statesBuf)
+	if stackBacked {
+		mergedReturnStates = statesBuf[:total]
+		mergedParents = parentsBuf[:total]
+	} else {
+		mergedReturnStates = make([]int, total)
+		mergedParents = make([]*PredictionContext, total)
+	}
+
 	i := 0 // walks a
 	j := 0 // walks b
 	k := 0 // walks target M array
-
-	mergedReturnStates := make([]int, len(a.returnStates)+len(b.returnStates))
-	mergedParents := make([]*PredictionContext, len(a.returnStates)+len(b.returnStates))
-	// walk and merge to yield mergedParents, mergedReturnStates
-	for i < len(a.returnStates) && j < len(b.returnStates) {
-		aParent := a.parents[i]
-		bParent := b.parents[j]
-		if a.returnStates[i] == b.returnStates[j] {
-			// same payload (stack tops are equal), must yield merged singleton
-			payload := a.returnStates[i]
-			// $+$ = $
+	for i < len(aStates) && j < len(bStates) {
+		aParent := aParents[i]
+		bParent := bParents[j]
+		if aStates[i] == bStates[j] {
+			payload := aStates[i]
 			bothDollars := payload == BasePredictionContextEmptyReturnState && aParent == nil && bParent == nil
-			axAX := aParent != nil && bParent != nil && aParent.Equals(bParent) // ax+ax
-			// ->
-			// ax
+			axAX := aParent != nil && bParent != nil && (aParent == bParent || aParent.Equals(bParent))
 			if bothDollars || axAX {
-				mergedParents[k] = aParent // choose left
+				mergedParents[k] = aParent
 				mergedReturnStates[k] = payload
-			} else { // ax+ay -> a'[x,y]
+			} else {
 				mergedParent := merge(aParent, bParent, rootIsWildcard, mergeCache)
 				mergedParents[k] = mergedParent
 				mergedReturnStates[k] = payload
 			}
-			i++ // hop over left one as usual
-			j++ // but also Skip one in right side since we merge
-		} else if a.returnStates[i] < b.returnStates[j] { // copy a[i] to M
-			mergedParents[k] = aParent
-			mergedReturnStates[k] = a.returnStates[i]
 			i++
-		} else { // b > a, copy b[j] to M
+			j++
+		} else if aStates[i] < bStates[j] {
+			mergedParents[k] = aParent
+			mergedReturnStates[k] = aStates[i]
+			i++
+		} else {
 			mergedParents[k] = bParent
-			mergedReturnStates[k] = b.returnStates[j]
+			mergedReturnStates[k] = bStates[j]
 			j++
 		}
 		k++
 	}
-	// copy over any payloads remaining in either array
-	if i < len(a.returnStates) {
-		for p := i; p < len(a.returnStates); p++ {
-			mergedParents[k] = a.parents[p]
-			mergedReturnStates[k] = a.returnStates[p]
+	if i < len(aStates) {
+		for p := i; p < len(aStates); p++ {
+			mergedParents[k] = aParents[p]
+			mergedReturnStates[k] = aStates[p]
 			k++
 		}
 	} else {
-		for p := j; p < len(b.returnStates); p++ {
-			mergedParents[k] = b.parents[p]
-			mergedReturnStates[k] = b.returnStates[p]
+		for p := j; p < len(bStates); p++ {
+			mergedParents[k] = bParents[p]
+			mergedReturnStates[k] = bStates[p]
 			k++
 		}
 	}
-	// trim merged if we combined a few that had same stack tops
-	if k < len(mergedParents) { // write index < last position trim
-		if k == 1 { // for just one merged element, return singleton top
-			pc := SingletonBasePredictionContextCreate(mergedParents[0], mergedReturnStates[0])
-			if mergeCache != nil {
-				mergeCache.Put(a, b, pc)
-			}
-			return pc
-		}
-		mergedParents = mergedParents[0:k]
-		mergedReturnStates = mergedReturnStates[0:k]
+
+	// Single merged element reduces directly to Singleton without allocating array slices.
+	if k == 1 {
+		return mergeCache.getOrCreateSingleton(mergedParents[0], mergedReturnStates[0])
 	}
+	mergedParents = mergedParents[:k]
+	mergedReturnStates = mergedReturnStates[:k]
 
-	M := NewArrayPredictionContext(mergedParents, mergedReturnStates)
-
-	// if we created same array as a or b, return that instead
-	// TODO: JI track whether this is possible above during merge sort for speed and possibly avoid an allocation
-	if M.Equals(a) {
-		if mergeCache != nil {
-			mergeCache.Put(a, b, a)
-		}
+	// Check subset equality BEFORE allocating an ArrayPredictionContext.
+	if a.pcType == PredictionContextArray && k == len(aStates) &&
+		intSlicesEqual(mergedReturnStates, aStates) && pcSliceEqual(mergedParents, aParents) {
 		if runtimeConfig.parserATNSimulatorTraceATNSim {
 			fmt.Println("mergeArrays a=" + a.String() + ",b=" + b.String() + " -> a")
 		}
 		return a
 	}
-	if M.Equals(b) {
-		if mergeCache != nil {
-			mergeCache.Put(a, b, b)
-		}
+	if b.pcType == PredictionContextArray && k == len(bStates) &&
+		intSlicesEqual(mergedReturnStates, bStates) && pcSliceEqual(mergedParents, bParents) {
 		if runtimeConfig.parserATNSimulatorTraceATNSim {
 			fmt.Println("mergeArrays a=" + a.String() + ",b=" + b.String() + " -> b")
 		}
 		return b
 	}
-	combineCommonParents(&mergedParents)
 
-	if mergeCache != nil {
-		mergeCache.Put(a, b, M)
-	}
+	outParents := make([]*PredictionContext, k)
+	copy(outParents, mergedParents)
+	outStates := make([]int, k)
+	copy(outStates, mergedReturnStates)
+	combineCommonParents(&outParents)
+	M := NewArrayPredictionContext(outParents, outStates)
 	if runtimeConfig.parserATNSimulatorTraceATNSim {
 		fmt.Println("mergeArrays a=" + a.String() + ",b=" + b.String() + " -> " + M.String())
 	}
@@ -682,25 +726,59 @@ func mergeArrays(a, b *PredictionContext, rootIsWildcard bool, mergeCache *JPCMa
 //
 //goland:noinspection GoUnusedFunction
 func combineCommonParents(parents *[]*PredictionContext) {
-	// yaklang perf: use a plain pointer-identity map instead of JStore.
-	// JStore allocs a struct + map[int][]T + grows bucket slices per call;
-	// a plain map is one alloc and faster lookup. We lose deep-Equals dedup
-	// (equal-but-different-pointer parents won't be unified), but that only
-	// affects memory sharing, not correctness. The GC savings dominate.
-	uniqueParents := make(map[*PredictionContext]*PredictionContext, len(*parents))
-	for p := 0; p < len(*parents); p++ {
-		parent := (*parents)[p]
-		if _, ok := uniqueParents[parent]; !ok {
-			uniqueParents[parent] = parent
-		}
+	ps := *parents
+	n := len(ps)
+	if n <= 1 {
+		return
 	}
-	for q := 0; q < len(*parents); q++ {
-		(*parents)[q] = uniqueParents[(*parents)[q]]
+	if n <= 8 {
+		var memo [128]pcEqPair
+		for i := 1; i < n; i++ {
+			pi := ps[i]
+			if pi == nil {
+				continue
+			}
+			for j := 0; j < i; j++ {
+				pj := ps[j]
+				if pj == nil {
+					continue
+				}
+				if pi == pj {
+					break
+				}
+				if pi.cachedHash == pj.cachedHash && pcEquals(pi, pj, &memo) {
+					ps[i] = pj
+					break
+				}
+			}
+		}
+		return
+	}
+	byHash := make(map[int][]*PredictionContext, n)
+	var memo [128]pcEqPair
+	for i := 0; i < n; i++ {
+		pi := ps[i]
+		if pi == nil {
+			continue
+		}
+		cands := byHash[pi.cachedHash]
+		var match *PredictionContext
+		for _, cand := range cands {
+			if pi == cand || pcEquals(pi, cand, &memo) {
+				match = cand
+				break
+			}
+		}
+		if match != nil {
+			ps[i] = match
+		} else {
+			byHash[pi.cachedHash] = append(cands, pi)
+		}
 	}
 }
 
 func getCachedBasePredictionContext(context *PredictionContext, contextCache *PredictionContextCache, visited *VisitRecord) *PredictionContext {
-	if context.isEmpty() {
+	if context == nil || context.isEmpty() {
 		return context
 	}
 	existing, present := visited.Get(context)
@@ -713,25 +791,25 @@ func getCachedBasePredictionContext(context *PredictionContext, contextCache *Pr
 		visited.Put(context, existing)
 		return existing
 	}
-	changed := false
-	parents := make([]*PredictionContext, context.length())
-	for i := 0; i < len(parents); i++ {
-		parent := getCachedBasePredictionContext(context.GetParent(i), contextCache, visited)
-		if changed || !parent.Equals(context.GetParent(i)) {
-			if !changed {
-				parents = make([]*PredictionContext, context.length())
-				for j := 0; j < context.length(); j++ {
+	n := context.length()
+	var parents []*PredictionContext
+	for i := 0; i < n; i++ {
+		origParent := context.GetParent(i)
+		parent := getCachedBasePredictionContext(origParent, contextCache, visited)
+		if parents != nil || (parent != origParent && !parent.Equals(origParent)) {
+			if parents == nil {
+				parents = make([]*PredictionContext, n)
+				for j := 0; j < i; j++ {
 					parents[j] = context.GetParent(j)
 				}
-				changed = true
 			}
 			parents[i] = parent
 		}
 	}
-	if !changed {
-		contextCache.add(context)
-		visited.Put(context, context)
-		return context
+	if parents == nil {
+		cached := contextCache.add(context)
+		visited.Put(context, cached)
+		return cached
 	}
 	var updated *PredictionContext
 	if len(parents) == 0 {
@@ -741,7 +819,7 @@ func getCachedBasePredictionContext(context *PredictionContext, contextCache *Pr
 	} else {
 		updated = NewArrayPredictionContext(parents, context.GetReturnStates())
 	}
-	contextCache.add(updated)
+	updated = contextCache.add(updated)
 	visited.Put(updated, updated)
 	visited.Put(context, updated)
 

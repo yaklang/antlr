@@ -19,13 +19,20 @@ type BaseATNSimulator struct {
 }
 
 func (b *BaseATNSimulator) getCachedContext(context *PredictionContext) *PredictionContext {
-	if b.sharedContextCache == nil {
+	if b.sharedContextCache == nil || context == nil || context.isEmpty() {
 		return context
 	}
 
-	//visited := NewJMap[*PredictionContext, *PredictionContext, Comparator[*PredictionContext]](pContextEqInst, PredictionVisitedCollection, "Visit map in getCachedContext()")
 	visited := NewVisitRecord()
+	defer visited.Release()
 	return getCachedBasePredictionContext(context, b.sharedContextCache, visited)
+}
+
+func (b *BaseATNSimulator) DetachCaches() {
+	if b.sharedContextCache != nil {
+		b.sharedContextCache = nil
+	}
+	b.decisionToDFA = nil
 }
 
 func (b *BaseATNSimulator) SharedContextCache() *PredictionContextCache {

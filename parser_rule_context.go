@@ -80,6 +80,14 @@ func (prc *BaseParserRuleContext) SetException(e RecognitionException) {
 	prc.exception = e
 }
 
+func (prc *BaseParserRuleContext) ClearException() {
+	prc.exception = nil
+}
+
+func (prc *BaseParserRuleContext) DetachParent() {
+	prc.parentCtx = nil
+}
+
 func (prc *BaseParserRuleContext) GetChildren() []Tree {
 	return prc.children
 }

@@ -10,6 +10,7 @@ var BasePredictionContextEMPTY = &PredictionContext{
 // context cash associated with contexts in DFA states. This cache
 // can be used for both lexers and parsers.
 type PredictionContextCache struct {
+	mu    RWMutex
 	cache *JMap[*PredictionContext, *PredictionContext, Comparator[*PredictionContext]]
 }
 
@@ -27,22 +28,40 @@ func (p *PredictionContextCache) add(ctx *PredictionContext) *PredictionContext 
 		return BasePredictionContextEMPTY
 	}
 
-	// Put will return the existing entry if it is present (note this is done via Equals, not whether it is
-	// the same pointer), otherwise it will add the new entry and return that.
-	//
+	p.mu.RLock()
 	existing, present := p.cache.Get(ctx)
+	p.mu.RUnlock()
 	if present {
 		return existing
 	}
+
+	p.mu.Lock()
+	existing, present = p.cache.Get(ctx)
+	if present {
+		p.mu.Unlock()
+		return existing
+	}
 	p.cache.Put(ctx, ctx)
+	p.mu.Unlock()
 	return ctx
 }
 
 func (p *PredictionContextCache) Get(ctx *PredictionContext) (*PredictionContext, bool) {
+	p.mu.RLock()
 	pc, exists := p.cache.Get(ctx)
+	p.mu.RUnlock()
 	return pc, exists
 }
 
 func (p *PredictionContextCache) length() int {
-	return p.cache.Len()
+	p.mu.RLock()
+	n := p.cache.Len()
+	p.mu.RUnlock()
+	return n
+}
+
+func (p *PredictionContextCache) Clear() {
+	p.mu.Lock()
+	p.cache.Clear()
+	p.mu.Unlock()
 }

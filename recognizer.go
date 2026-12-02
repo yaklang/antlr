@@ -224,8 +224,28 @@ func (b *BaseRecognizer) GetTokenErrorDisplay(t Token) string {
 	return "'" + s + "'"
 }
 
+var emptyErrorListener ErrorListener = &DefaultErrorListener{}
+
 func (b *BaseRecognizer) GetErrorListenerDispatch() ErrorListener {
-	return NewProxyErrorListener(b.listeners)
+	switch len(b.listeners) {
+	case 0:
+		return emptyErrorListener
+	case 1:
+		return b.listeners[0]
+	default:
+		return NewProxyErrorListener(b.listeners)
+	}
+}
+
+func (b *BaseRecognizer) hasCustomErrorListener() bool {
+	for _, l := range b.listeners {
+		switch l.(type) {
+		case nil, *DefaultErrorListener, *ConsoleErrorListener:
+		default:
+			return true
+		}
+	}
+	return false
 }
 
 // Sempred embedding structs need to override this if there are sempreds or actions

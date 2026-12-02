@@ -137,7 +137,15 @@ func (t *TerminalNodeImpl) GetParent() Tree {
 }
 
 func (t *TerminalNodeImpl) SetParent(tree Tree) {
+	if tree == nil {
+		t.parentCtx = nil
+		return
+	}
 	t.parentCtx = tree.(RuleContext)
+}
+
+func (t *TerminalNodeImpl) DetachParent() {
+	t.parentCtx = nil
 }
 
 func (t *TerminalNodeImpl) GetPayload() interface{} {

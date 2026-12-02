@@ -271,6 +271,7 @@ type PredicateTransition struct {
 	BaseAbstractPredicateTransition
 	isCtxDependent       bool
 	ruleIndex, predIndex int
+	predicate            *Predicate
 }
 
 func NewPredicateTransition(target ATNState, ruleIndex, predIndex int, isCtxDependent bool) *PredicateTransition {
@@ -285,6 +286,7 @@ func NewPredicateTransition(target ATNState, ruleIndex, predIndex int, isCtxDepe
 		isCtxDependent: isCtxDependent,
 		ruleIndex:      ruleIndex,
 		predIndex:      predIndex,
+		predicate:      NewPredicate(ruleIndex, predIndex, isCtxDependent),
 	}
 }
 
@@ -293,6 +295,9 @@ func (t *PredicateTransition) Matches(_, _, _ int) bool {
 }
 
 func (t *PredicateTransition) getPredicate() *Predicate {
+	if t.predicate != nil {
+		return t.predicate
+	}
 	return NewPredicate(t.ruleIndex, t.predIndex, t.isCtxDependent)
 }
 
@@ -411,6 +416,7 @@ func (t *WildcardTransition) String() string {
 type PrecedencePredicateTransition struct {
 	BaseAbstractPredicateTransition
 	precedence int
+	predicate  *PrecedencePredicate
 }
 
 func NewPrecedencePredicateTransition(target ATNState, precedence int) *PrecedencePredicateTransition {
@@ -423,6 +429,7 @@ func NewPrecedencePredicateTransition(target ATNState, precedence int) *Preceden
 			},
 		},
 		precedence: precedence,
+		predicate:  NewPrecedencePredicate(precedence),
 	}
 }
 
@@ -431,6 +438,9 @@ func (t *PrecedencePredicateTransition) Matches(_, _, _ int) bool {
 }
 
 func (t *PrecedencePredicateTransition) getPredicate() *PrecedencePredicate {
+	if t.predicate != nil {
+		return t.predicate
+	}
 	return NewPrecedencePredicate(t.precedence)
 }
 

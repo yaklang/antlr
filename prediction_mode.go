@@ -195,8 +195,83 @@ func PredictionModehasSLLConflictTerminatingPrediction(mode int, configs *ATNCon
 		// now we have combined contexts for configs with dissimilar predicates
 	}
 	// pure SLL or combined SLL+LL mode parsing
-	altsets := PredictionModegetConflictingAltSubsets(configs)
-	return PredictionModehasConflictingAltSet(altsets) && !PredictionModehasStateAssociatedWithOneAlt(configs)
+	return predictionModeHasConflictingAltSubset(configs) && !PredictionModehasStateAssociatedWithOneAlt(configs)
+}
+
+type stateCtxAlt struct {
+	state int
+	ctx   *PredictionContext
+	alt   int
+}
+
+func predictionModeHasConflictingAltSubset(configs *ATNConfigSet) bool {
+	n := len(configs.configs)
+	if n <= 1 {
+		return false
+	}
+	if n <= 128 {
+		var buf [128]stateCtxAlt
+		k := 0
+		for _, c := range configs.configs {
+			sn := c.state.GetStateNumber()
+			ctx := c.context
+			alt := c.alt
+			matched := false
+			for i := 0; i < k; i++ {
+				if buf[i].state == sn && (buf[i].ctx == ctx || (buf[i].ctx != nil && ctx != nil && buf[i].ctx.cachedHash == ctx.cachedHash && buf[i].ctx.Equals(ctx))) {
+					if buf[i].alt != alt {
+						return true
+					}
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				buf[k] = stateCtxAlt{state: sn, ctx: ctx, alt: alt}
+				k++
+			}
+		}
+		return false
+	}
+
+	// Open-addressed table for >128 configs: zero JMap / BitSet allocations.
+	capPow2 := 256
+	for capPow2 < n*2 {
+		capPow2 *= 2
+	}
+	slots := make([]stateCtxAlt, capPow2)
+	mask := uint32(capPow2 - 1)
+	for _, c := range configs.configs {
+		sn := c.state.GetStateNumber()
+		ctx := c.context
+		alt := c.alt
+		var ch int
+		if ctx != nil {
+			ch = ctx.cachedHash
+		}
+		h := uint32(7)
+		h = 31*h + uint32(sn)
+		h = 31*h + uint32(ch)
+		h ^= h >> 16
+		h *= 0x85ebca6b
+		h ^= h >> 13
+		idx := h & mask
+		for {
+			e := &slots[idx]
+			if e.alt == 0 {
+				*e = stateCtxAlt{state: sn, ctx: ctx, alt: alt}
+				break
+			}
+			if e.state == sn && (e.ctx == ctx || (e.ctx != nil && ctx != nil && e.ctx.cachedHash == ctx.cachedHash && e.ctx.Equals(ctx))) {
+				if e.alt != alt {
+					return true
+				}
+				break
+			}
+			idx = (idx + 1) & mask
+		}
+	}
+	return false
 }
 
 // PredictionModehasConfigInRuleStopState checks if any configuration in the given configs is in a
@@ -435,7 +510,7 @@ func PredictionModeallSubsetsEqual(altsets []*BitSet) bool {
 		alts := altsets[i]
 		if first == nil {
 			first = alts
-		} else if alts != first {
+		} else if !alts.equals(first) {
 			return false
 		}
 	}
@@ -507,9 +582,60 @@ func PredictionModeGetStateToAltMap(configs *ATNConfigSet) *AltDict {
 }
 
 func PredictionModehasStateAssociatedWithOneAlt(configs *ATNConfigSet) bool {
-	values := PredictionModeGetStateToAltMap(configs).values()
-	for i := 0; i < len(values); i++ {
-		if values[i].(*BitSet).length() == 1 {
+	var buf [32]struct {
+		state int
+		alt   int
+	}
+	n := 0
+	var large map[int]int
+
+	for _, c := range configs.configs {
+		sn := c.GetState().GetStateNumber()
+		alt := c.GetAlt()
+		if large != nil {
+			prev, ok := large[sn]
+			if !ok {
+				large[sn] = alt
+			} else if prev != alt {
+				large[sn] = -1
+			}
+			continue
+		}
+		found := false
+		for i := 0; i < n; i++ {
+			if buf[i].state == sn {
+				if buf[i].alt != alt {
+					buf[i].alt = -1
+				}
+				found = true
+				break
+			}
+		}
+		if !found {
+			if n < len(buf) {
+				buf[n].state = sn
+				buf[n].alt = alt
+				n++
+			} else {
+				large = make(map[int]int, n*2)
+				for i := 0; i < n; i++ {
+					large[buf[i].state] = buf[i].alt
+				}
+				large[sn] = alt
+			}
+		}
+	}
+
+	if large != nil {
+		for _, alt := range large {
+			if alt != -1 {
+				return true
+			}
+		}
+		return false
+	}
+	for i := 0; i < n; i++ {
+		if buf[i].alt != -1 {
 			return true
 		}
 	}

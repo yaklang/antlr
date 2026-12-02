@@ -698,3 +698,11 @@ func (p *BaseParser) SetTrace(trace *TraceListener) {
 		p.AddParseListener(p.tracer)
 	}
 }
+
+// DetachCaches detaches DFA and PredictionContextCache references held by
+// the parser's interpreter so long-lived parse trees do not retain shared caches.
+func (p *BaseParser) DetachCaches() {
+	if p != nil && p.Interpreter != nil {
+		p.Interpreter.DetachCaches()
+	}
+}

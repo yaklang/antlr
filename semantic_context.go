@@ -7,6 +7,7 @@ package antlr
 import (
 	"fmt"
 	"strconv"
+	"strings"
 )
 
 // SemanticContext is a tree structure used to record the semantic context in which
@@ -33,6 +34,17 @@ func SemanticContextandContext(a, b SemanticContext) SemanticContext {
 	if b == nil || b == SemanticContextNone {
 		return a
 	}
+	if a == b || a.Equals(b) {
+		return a
+	}
+	if pa, ok := a.(*PrecedencePredicate); ok {
+		if pb, ok := b.(*PrecedencePredicate); ok {
+			if pa.precedence <= pb.precedence {
+				return pa
+			}
+			return pb
+		}
+	}
 	result := NewAND(a, b)
 	if len(result.opnds) == 1 {
 		return result.opnds[0]
@@ -50,6 +62,17 @@ func SemanticContextorContext(a, b SemanticContext) SemanticContext {
 	}
 	if a == SemanticContextNone || b == SemanticContextNone {
 		return SemanticContextNone
+	}
+	if a == b || a.Equals(b) {
+		return a
+	}
+	if pa, ok := a.(*PrecedencePredicate); ok {
+		if pb, ok := b.(*PrecedencePredicate); ok {
+			if pa.precedence >= pb.precedence {
+				return pa
+			}
+			return pb
+		}
 	}
 	result := NewOR(a, b)
 	if len(result.opnds) == 1 {
@@ -195,62 +218,188 @@ type AND struct {
 	opnds []SemanticContext
 }
 
-func NewAND(a, b SemanticContext) *AND {
-
-	operands := NewJStore[SemanticContext, Comparator[SemanticContext]](semctxEqInst, SemanticContextCollection, "NewAND() operands")
-	if aa, ok := a.(*AND); ok {
-		for _, o := range aa.opnds {
-			operands.Put(o)
-		}
-	} else {
-		operands.Put(a)
+func semanticContextKind(s SemanticContext) int {
+	switch s.(type) {
+	case *Predicate:
+		return 0
+	case *PrecedencePredicate:
+		return 1
+	case *AND:
+		return 2
+	case *OR:
+		return 3
+	default:
+		return 4
 	}
+}
 
-	if ba, ok := b.(*AND); ok {
-		for _, o := range ba.opnds {
-			operands.Put(o)
-		}
-	} else {
-		operands.Put(b)
+func compareSemanticContexts(a, b SemanticContext) int {
+	if a == b {
+		return 0
 	}
-	precedencePredicates := PrecedencePredicatefilterPrecedencePredicates(operands)
-	if len(precedencePredicates) > 0 {
-		// interested in the transition with the lowest precedence
-		var reduced *PrecedencePredicate
+	ka, kb := semanticContextKind(a), semanticContextKind(b)
+	if ka != kb {
+		if ka < kb {
+			return -1
+		}
+		return 1
+	}
+	switch va := a.(type) {
+	case *Predicate:
+		vb := b.(*Predicate)
+		if va.ruleIndex != vb.ruleIndex {
+			if va.ruleIndex < vb.ruleIndex {
+				return -1
+			}
+			return 1
+		}
+		if va.predIndex != vb.predIndex {
+			if va.predIndex < vb.predIndex {
+				return -1
+			}
+			return 1
+		}
+		if va.isCtxDependent != vb.isCtxDependent {
+			if !va.isCtxDependent {
+				return -1
+			}
+			return 1
+		}
+		return 0
+	case *PrecedencePredicate:
+		vb := b.(*PrecedencePredicate)
+		if va.precedence < vb.precedence {
+			return -1
+		}
+		if va.precedence > vb.precedence {
+			return 1
+		}
+		return 0
+	case *AND:
+		return compareSemanticContextSlice(va.opnds, b.(*AND).opnds)
+	case *OR:
+		return compareSemanticContextSlice(va.opnds, b.(*OR).opnds)
+	default:
+		ha, hb := a.Hash(), b.Hash()
+		if ha < hb {
+			return -1
+		}
+		if ha > hb {
+			return 1
+		}
+		if a.Equals(b) {
+			return 0
+		}
+		sa, sb := a.String(), b.String()
+		if sa < sb {
+			return -1
+		}
+		if sa > sb {
+			return 1
+		}
+		return 0
+	}
+}
 
-		for _, p := range precedencePredicates {
-			if reduced == nil || p.precedence < reduced.precedence {
-				reduced = p
+func compareSemanticContextSlice(a, b []SemanticContext) int {
+	if len(a) != len(b) {
+		if len(a) < len(b) {
+			return -1
+		}
+		return 1
+	}
+	for i := range a {
+		if c := compareSemanticContexts(a[i], b[i]); c != 0 {
+			return c
+		}
+	}
+	return 0
+}
+
+func combineSemanticOperands(a, b SemanticContext, isAND bool) []SemanticContext {
+	var buf [8]SemanticContext
+	ops := buf[:0]
+	var reduced *PrecedencePredicate
+
+	addOperand := func(op SemanticContext) {
+		if op == nil {
+			return
+		}
+		if pp, ok := op.(*PrecedencePredicate); ok {
+			if reduced == nil || (isAND && pp.precedence < reduced.precedence) || (!isAND && pp.precedence > reduced.precedence) {
+				reduced = pp
+			}
+			return
+		}
+		for _, existing := range ops {
+			if existing == op || existing.Equals(op) {
+				return
 			}
 		}
-
-		operands.Put(reduced)
+		ops = append(ops, op)
 	}
 
-	vs := operands.Values()
-	opnds := make([]SemanticContext, len(vs))
-	copy(opnds, vs)
+	collect := func(s SemanticContext) {
+		if isAND {
+			if andCtx, ok := s.(*AND); ok {
+				for _, op := range andCtx.opnds {
+					addOperand(op)
+				}
+				return
+			}
+		} else {
+			if orCtx, ok := s.(*OR); ok {
+				for _, op := range orCtx.opnds {
+					addOperand(op)
+				}
+				return
+			}
+		}
+		addOperand(s)
+	}
 
-	and := new(AND)
-	and.opnds = opnds
+	collect(a)
+	collect(b)
+	if reduced != nil {
+		ops = append(ops, reduced)
+	}
 
-	return and
+	// Deterministic canonical ordering guarantees hash/equals commutativity.
+	for i := 1; i < len(ops); i++ {
+		cur := ops[i]
+		j := i - 1
+		for j >= 0 && compareSemanticContexts(cur, ops[j]) < 0 {
+			ops[j+1] = ops[j]
+			j--
+		}
+		ops[j+1] = cur
+	}
+
+	out := make([]SemanticContext, len(ops))
+	copy(out, ops)
+	return out
+}
+
+func NewAND(a, b SemanticContext) *AND {
+	return &AND{
+		opnds: combineSemanticOperands(a, b, true),
+	}
 }
 
 func (a *AND) Equals(other Collectable[SemanticContext]) bool {
 	if a == other {
 		return true
 	}
-	if _, ok := other.(*AND); !ok {
+	otherAND, ok := other.(*AND)
+	if !ok || otherAND == nil || len(a.opnds) != len(otherAND.opnds) {
 		return false
-	} else {
-		for i, v := range other.(*AND).opnds {
-			if !a.opnds[i].Equals(v) {
-				return false
-			}
-		}
-		return true
 	}
+	for i, v := range otherAND.opnds {
+		if !a.opnds[i].Equals(v) {
+			return false
+		}
+	}
+	return true
 }
 
 // {@inheritDoc}
@@ -321,18 +470,25 @@ func (o *OR) Hash() int {
 	return murmurFinish(h, len(o.opnds))
 }
 
+func joinSemanticStrings(opnds []SemanticContext, sep string) string {
+	switch len(opnds) {
+	case 0:
+		return ""
+	case 1:
+		return fmt.Sprint(opnds[0])
+	default:
+		var sb strings.Builder
+		sb.WriteString(fmt.Sprint(opnds[0]))
+		for _, o := range opnds[1:] {
+			sb.WriteString(sep)
+			sb.WriteString(fmt.Sprint(o))
+		}
+		return sb.String()
+	}
+}
+
 func (a *AND) String() string {
-	s := ""
-
-	for _, o := range a.opnds {
-		s += "&& " + fmt.Sprint(o)
-	}
-
-	if len(s) > 3 {
-		return s[0:3]
-	}
-
-	return s
+	return joinSemanticStrings(a.opnds, "&& ")
 }
 
 //
@@ -345,61 +501,25 @@ type OR struct {
 }
 
 func NewOR(a, b SemanticContext) *OR {
-
-	operands := NewJStore[SemanticContext, Comparator[SemanticContext]](semctxEqInst, SemanticContextCollection, "NewOR() operands")
-	if aa, ok := a.(*OR); ok {
-		for _, o := range aa.opnds {
-			operands.Put(o)
-		}
-	} else {
-		operands.Put(a)
+	return &OR{
+		opnds: combineSemanticOperands(a, b, false),
 	}
-
-	if ba, ok := b.(*OR); ok {
-		for _, o := range ba.opnds {
-			operands.Put(o)
-		}
-	} else {
-		operands.Put(b)
-	}
-	precedencePredicates := PrecedencePredicatefilterPrecedencePredicates(operands)
-	if len(precedencePredicates) > 0 {
-		// interested in the transition with the lowest precedence
-		var reduced *PrecedencePredicate
-
-		for _, p := range precedencePredicates {
-			if reduced == nil || p.precedence > reduced.precedence {
-				reduced = p
-			}
-		}
-
-		operands.Put(reduced)
-	}
-
-	vs := operands.Values()
-
-	opnds := make([]SemanticContext, len(vs))
-	copy(opnds, vs)
-
-	o := new(OR)
-	o.opnds = opnds
-
-	return o
 }
 
 func (o *OR) Equals(other Collectable[SemanticContext]) bool {
 	if o == other {
 		return true
-	} else if _, ok := other.(*OR); !ok {
-		return false
-	} else {
-		for i, v := range other.(*OR).opnds {
-			if !o.opnds[i].Equals(v) {
-				return false
-			}
-		}
-		return true
 	}
+	otherOR, ok := other.(*OR)
+	if !ok || otherOR == nil || len(o.opnds) != len(otherOR.opnds) {
+		return false
+	}
+	for i, v := range otherOR.opnds {
+		if !o.opnds[i].Equals(v) {
+			return false
+		}
+	}
+	return true
 }
 
 // <p>
@@ -450,15 +570,5 @@ func (o *OR) evalPrecedence(parser Recognizer, outerContext RuleContext) Semanti
 }
 
 func (o *OR) String() string {
-	s := ""
-
-	for _, o := range o.opnds {
-		s += "|| " + fmt.Sprint(o)
-	}
-
-	if len(s) > 3 {
-		return s[0:3]
-	}
-
-	return s
+	return joinSemanticStrings(o.opnds, "|| ")
 }

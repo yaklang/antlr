@@ -170,3 +170,19 @@ func (d *DFA) ToLexerString() string {
 
 	return NewLexerDFASerializer(d).String()
 }
+
+// Clear drops cached states and resets the start state while preserving
+// decision metadata and precedence configuration.
+func (d *DFA) Clear() {
+	d.states = nil
+	d.numstates = 0
+	if d.getPrecedenceDfa() {
+		precedenceState := NewDFAState(-1, NewATNConfigSet(false))
+		precedenceState.initEdges(0)
+		precedenceState.isAcceptState = false
+		precedenceState.requiresFullContext = false
+		d.setS0(precedenceState)
+	} else {
+		d.setS0(nil)
+	}
+}

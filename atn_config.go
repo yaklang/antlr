@@ -98,6 +98,14 @@ func (a *ATNConfig) setPrecedenceFilterSuppressed(v bool) {
 	a.precedenceFilterSuppressed = v
 }
 
+func (a *ATNConfig) clone() *ATNConfig {
+	if a == nil {
+		return nil
+	}
+	c := *a
+	return &c
+}
+
 // GetState returns the ATN state associated with this configuration
 func (a *ATNConfig) GetState() ATNState {
 	return a.state
@@ -312,15 +320,12 @@ func (a *ATNConfig) LEquals(other Collectable[*ATNConfig]) bool {
 		return false
 	}
 
-	switch {
-	case a.lexerActionExecutor == nil && otherT.lexerActionExecutor == nil:
-		return true
-	case a.lexerActionExecutor != nil && otherT.lexerActionExecutor != nil:
-		if !a.lexerActionExecutor.Equals(otherT.lexerActionExecutor) {
+	if a.lexerActionExecutor == nil {
+		if otherT.lexerActionExecutor != nil {
 			return false
 		}
-	default:
-		return false // One but not both, are nil
+	} else if otherT.lexerActionExecutor == nil || !a.lexerActionExecutor.Equals(otherT.lexerActionExecutor) {
+		return false
 	}
 
 	return a.PEquals(otherT)

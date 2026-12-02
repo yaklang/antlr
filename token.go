@@ -14,6 +14,15 @@ type TokenSourceCharStreamPair struct {
 	charStream  CharStream
 }
 
+var emptyTokenSourcePair = &TokenSourceCharStreamPair{}
+
+// DetachTokenSource clears the tokenSource reference stored in this pair.
+func (p *TokenSourceCharStreamPair) DetachTokenSource() {
+	if p != nil {
+		p.tokenSource = nil
+	}
+}
+
 // A token has properties: text, type, line, character position in the line
 // (so we can ignore tabs), token channel, index, and source from which
 // we obtained this token.
@@ -120,6 +129,17 @@ func (b *BaseToken) GetText() string {
 
 func (b *BaseToken) SetText(text string) {
 	b.text = text
+}
+
+// Slim materializes the token text and drops references to the lexer and input stream.
+func (b *BaseToken) Slim() {
+	if b == nil {
+		return
+	}
+	if b.text == "" {
+		b.text = b.GetText()
+	}
+	b.source = emptyTokenSourcePair
 }
 
 func (b *BaseToken) GetTokenIndex() int {

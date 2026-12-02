@@ -145,11 +145,34 @@ func (i *IntervalSet) complement(start int, stop int) *IntervalSet {
 }
 
 func (i *IntervalSet) contains(item int) bool {
-	if i.intervals == nil {
+	n := len(i.intervals)
+	if n == 0 {
 		return false
 	}
-	for k := 0; k < len(i.intervals); k++ {
-		if i.intervals[k].Contains(item) {
+	if item < i.intervals[0].Start || item >= i.intervals[n-1].Stop {
+		return false
+	}
+	if n <= 8 {
+		for k := 0; k < n; k++ {
+			iv := i.intervals[k]
+			if item < iv.Start {
+				return false
+			}
+			if item < iv.Stop {
+				return true
+			}
+		}
+		return false
+	}
+	lo, hi := 0, n-1
+	for lo <= hi {
+		mid := int(uint(lo+hi) >> 1)
+		iv := i.intervals[mid]
+		if item < iv.Start {
+			hi = mid - 1
+		} else if item >= iv.Stop {
+			lo = mid + 1
+		} else {
 			return true
 		}
 	}

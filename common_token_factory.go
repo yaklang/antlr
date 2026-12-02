@@ -86,8 +86,10 @@ func (a *ArenaTokenFactory) SetCopyText(copyText bool) {
 	a.copyText = copyText
 }
 
+const maxRetainedArenaTokens = 4096
+
 // Reset clears populated slots in previously used slabs and rewinds the arena
-// cursor so backing slabs can be reused without retaining old references.
+// cursor so backing slabs can be reused without retaining unbounded references.
 func (a *ArenaTokenFactory) Reset() {
 	for i := 0; i < len(a.slabs); i++ {
 		used := len(a.slabs[i])
@@ -98,6 +100,21 @@ func (a *ArenaTokenFactory) Reset() {
 		}
 		if used > 0 {
 			clear(a.slabs[i][:used])
+		}
+	}
+	if len(a.slabs) > 1 {
+		totalSlots := 0
+		keep := len(a.slabs)
+		for i := 0; i < len(a.slabs); i++ {
+			totalSlots += len(a.slabs[i])
+			if totalSlots >= maxRetainedArenaTokens {
+				keep = i + 1
+				break
+			}
+		}
+		if keep < len(a.slabs) {
+			clear(a.slabs[keep:])
+			a.slabs = a.slabs[:keep]
 		}
 	}
 	a.slabIdx = 0

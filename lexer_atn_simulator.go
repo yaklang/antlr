@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 //goland:noinspection GoUnusedGlobalVariable
@@ -117,10 +118,66 @@ func (l *LexerATNSimulator) Match(input CharStream, mode int) int {
 		case *ASCIIInputStream:
 			return l.matchCachedLexerEdges(in, s0, &in.index, in.data, nil)
 		case *InputStream:
+			if in.ascii {
+				return l.matchCachedLexerEdges(in, s0, &in.index, in.str, nil)
+			}
+			if len(in.str) > 0 && in.data == nil {
+				return l.matchCachedLexerEdgesUTF8(in, s0)
+			}
 			return l.matchCachedLexerEdges(in, s0, &in.index, "", in.data)
 		}
 	}
 	return l.execATN(input, s0)
+}
+
+func (l *LexerATNSimulator) matchCachedLexerEdgesUTF8(in *InputStream, state *DFAState) int {
+	pos, line, column := in.index, l.Line, l.CharPositionInLine
+	bOff := in.byteOffset(pos)
+	accept := *l.prevAccept
+	edges := state.edges.Load()
+	var target *DFAState
+	var ch int
+	for {
+		if state.isAcceptState {
+			accept = SimState{index: pos, line: line, column: column, dfaState: state}
+		}
+		if uint(bOff) >= uint(len(in.str)) {
+			target = nil
+			break
+		}
+		ch = int(in.str[bOff])
+		if ch >= utf8.RuneSelf || ch < LexerATNSimulatorMinDFAEdge || ch > LexerATNSimulatorMaxDFAEdge {
+			target = nil
+			break
+		}
+		target = edges.get(ch - LexerATNSimulatorMinDFAEdge)
+		if target == nil || target == ATNSimulatorError {
+			break
+		}
+		pos++
+		bOff++
+		if ch == '\n' {
+			line++
+			column = 0
+		} else {
+			column++
+		}
+		if target != state {
+			state = target
+			edges = state.edges.Load()
+		}
+	}
+	in.cachedRune, in.cachedByte = pos, bOff
+	*l.prevAccept = accept
+	if target == ATNSimulatorError && accept.dfaState != nil && accept.dfaState.lexerActionExecutor == nil {
+		in.index, l.Line, l.CharPositionInLine = accept.index, accept.line, accept.column
+		return accept.dfaState.prediction
+	}
+	in.index, l.Line, l.CharPositionInLine = pos, line, column
+	if target == ATNSimulatorError {
+		return l.failOrAccept(l.prevAccept, in, state.configs, ch)
+	}
+	return l.execATN(in, state)
 }
 
 // Follow published DFA edges over the stream's string or rune buffer. Commit
@@ -659,8 +716,7 @@ func (l *LexerATNSimulator) addDFAState(configs *ATNConfigSet, suppressEdge bool
 		// We need to add the new state
 		//
 		proposed.stateNumber = dfa.Len()
-		configs.readOnly = true
-		configs.configLookup = nil // Not needed now
+		configs.finalizeReadOnly()
 		proposed.configs = configs
 		dfa.Put(proposed)
 	}

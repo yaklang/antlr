@@ -87,9 +87,19 @@ func (c *CommonTokenStream) Reset() {
 	c.Seek(0)
 }
 
+const maxRetainedTokensCap = 16384
+
 func (c *CommonTokenStream) resetTokens() {
 	if c.tokensExposed.Swap(false) {
+		if len(c.tokens) > maxRetainedTokensCap {
+			c.tokens = nil
+			return
+		}
 		c.tokens = make([]Token, 0, len(c.tokens))
+		return
+	}
+	if cap(c.tokens) > maxRetainedTokensCap {
+		c.tokens = nil
 		return
 	}
 	clear(c.tokens)
