@@ -129,6 +129,7 @@ func (l *LexerATNSimulator) Match(input CharStream, mode int) int {
 func (l *LexerATNSimulator) matchCachedLexerEdges(input CharStream, state *DFAState, index *int, ascii string, runes []rune) int {
 	pos, line, column := *index, l.Line, l.CharPositionInLine
 	accept := *l.prevAccept
+	edges := state.edges.Load()
 	var target *DFAState
 	var ch int
 	for {
@@ -145,7 +146,7 @@ func (l *LexerATNSimulator) matchCachedLexerEdges(input CharStream, state *DFASt
 		if ch < LexerATNSimulatorMinDFAEdge || ch > LexerATNSimulatorMaxDFAEdge {
 			break
 		}
-		target = state.getExistingEdge(ch - LexerATNSimulatorMinDFAEdge)
+		target = edges.get(ch - LexerATNSimulatorMinDFAEdge)
 		if target == nil || target == ATNSimulatorError {
 			break
 		}
@@ -156,10 +157,18 @@ func (l *LexerATNSimulator) matchCachedLexerEdges(input CharStream, state *DFASt
 		} else {
 			column++
 		}
-		state = target
+		if target != state {
+			state = target
+			edges = state.edges.Load()
+		}
+	}
+	*l.prevAccept = accept
+	if target == ATNSimulatorError && accept.dfaState != nil && accept.dfaState.lexerActionExecutor == nil {
+		// No action can observe the speculative cursor. Restore the longest match directly.
+		*index, l.Line, l.CharPositionInLine = accept.index, accept.line, accept.column
+		return accept.dfaState.prediction
 	}
 	*index, l.Line, l.CharPositionInLine = pos, line, column
-	*l.prevAccept = accept
 	if target == ATNSimulatorError {
 		return l.failOrAccept(l.prevAccept, input, state.configs, ch)
 	}

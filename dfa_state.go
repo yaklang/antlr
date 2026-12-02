@@ -127,7 +127,10 @@ func (d *DFAState) numEdges() int {
 }
 
 func (d *DFAState) getExistingEdge(i int) *DFAState {
-	tbl := d.edges.Load()
+	return d.edges.Load().get(i)
+}
+
+func (tbl *dfaEdgeTable) get(i int) *DFAState {
 	if tbl == nil || uint(i) >= uint(len(tbl.slots)) {
 		return nil
 	}

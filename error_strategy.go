@@ -194,8 +194,12 @@ func (d *DefaultErrorStrategy) Sync(recognizer Parser) {
 	s := recognizer.GetInterpreter().atn.states[recognizer.GetState()]
 	la := recognizer.GetTokenStream().LA(1)
 
-	// try cheaper subset first might get lucky. seems to shave a wee bit off
-	nextTokens := recognizer.GetATN().NextTokens(s, nil)
+	// The deserializer builds these states with atomically published lookahead.
+	// Keep the ATN lock for the first computation.
+	nextTokens := s.GetNextTokenWithinRule()
+	if nextTokens == nil {
+		nextTokens = recognizer.GetATN().NextTokensNoContext(s)
+	}
 	if nextTokens.contains(TokenEpsilon) || nextTokens.contains(la) {
 		return
 	}

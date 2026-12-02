@@ -142,6 +142,31 @@ func TestCachedLexerCursor(t *testing.T) {
 	}
 }
 
+func TestCachedLexerSelfLoopRollback(t *testing.T) {
+	start, word, suffix := NewDFAState(0, nil), NewDFAState(1, nil), NewDFAState(2, nil)
+	word.isAcceptState = true
+	word.setPrediction(1)
+	dfa := NewDFA(nil, 0)
+	dfa.setS0(start)
+	sim := NewLexerATNSimulator(nil, NewATN(ATNTypeLexer, 1), []*DFA{dfa}, nil)
+	sim.addDFAEdge(start, 'a', word, nil)
+	sim.addDFAEdge(word, 'a', word, nil)
+	sim.addDFAEdge(word, '\n', suffix, nil)
+	sim.addDFAEdge(suffix, 'x', suffix, nil)
+	sim.addDFAEdge(suffix, '!', ATNSimulatorError, nil)
+
+	const source = "aaa\nxx!"
+	for _, input := range []CharStream{NewASCIIInputStream(source), NewInputStream(source)} {
+		sim.reset()
+		if sim.Match(input, 0) != 1 || input.Index() != 3 || input.LA(1) != '\n' || sim.Line != 1 || sim.CharPositionInLine != 3 {
+			t.Fatalf("%T did not rewind to the last accept: index=%d line=%d column=%d", input, input.Index(), sim.Line, sim.CharPositionInLine)
+		}
+		if sim.prevAccept.dfaState != word || sim.prevAccept.index != input.Index() {
+			t.Fatal("the saved accepting state does not match the restored cursor")
+		}
+	}
+}
+
 func FuzzCachedLexerCursor(f *testing.F) {
 	for _, s := range []string{"a\nb!", "a\nbx\na", "!!", "a\n界", "\xffa", ""} {
 		f.Add(s)
