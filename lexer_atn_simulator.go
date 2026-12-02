@@ -97,10 +97,7 @@ func (l *LexerATNSimulator) Match(input CharStream, mode int) int {
 
 	dfa := l.decisionToDFA[mode]
 
-	var s0 *DFAState
-	l.atn.stateMu.RLock()
-	s0 = dfa.getS0()
-	l.atn.stateMu.RUnlock()
+	s0 := dfa.getS0()
 
 	if s0 == nil {
 		return l.MatchATN(input)
@@ -214,12 +211,7 @@ func (l *LexerATNSimulator) getExistingTargetState(s *DFAState, t int) *DFAState
 		return nil
 	}
 
-	l.atn.edgeMu.RLock()
-	defer l.atn.edgeMu.RUnlock()
-	if s.getEdges() == nil {
-		return nil
-	}
-	target := s.getIthEdge(t - LexerATNSimulatorMinDFAEdge)
+	target := s.getExistingEdge(t - LexerATNSimulatorMinDFAEdge)
 	if runtimeConfig.lexerATNSimulatorDebug && target != nil {
 		fmt.Println("reuse state " + strconv.Itoa(s.stateNumber) + " edge to " + strconv.Itoa(target.stateNumber))
 	}
@@ -552,9 +544,9 @@ func (l *LexerATNSimulator) addDFAEdge(from *DFAState, tk int, to *DFAState, cfg
 	}
 	l.atn.edgeMu.Lock()
 	defer l.atn.edgeMu.Unlock()
-	if from.getEdges() == nil {
+	if !from.hasEdges() {
 		// make room for tokens 1..n and -1 masquerading as index 0
-		from.setEdges(make([]*DFAState, LexerATNSimulatorMaxDFAEdge-LexerATNSimulatorMinDFAEdge+1))
+		from.initEdges(LexerATNSimulatorMaxDFAEdge - LexerATNSimulatorMinDFAEdge + 1)
 	}
 	from.setIthEdge(tk-LexerATNSimulatorMinDFAEdge, to) // connect
 

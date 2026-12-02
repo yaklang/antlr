@@ -4,6 +4,8 @@
 
 package antlr
 
+import "sync/atomic"
+
 // DFA represents the Deterministic Finite Automaton used by the recognizer, including all the states it can
 // reach and the transitions between them.
 type DFA struct {
@@ -22,11 +24,11 @@ type DFA struct {
 
 	numstates int
 
-	s0 *DFAState
+	s0 atomic.Pointer[DFAState]
 
 	// precedenceDfa is the backing field for isPrecedenceDfa and setPrecedenceDfa.
 	// True if the DFA is for a precedence decision and false otherwise.
-	precedenceDfa bool
+	precedenceDfa atomic.Bool
 }
 
 func NewDFA(atnStartState DecisionState, decision int) *DFA {
@@ -36,10 +38,11 @@ func NewDFA(atnStartState DecisionState, decision int) *DFA {
 		states:        nil, // Lazy initialize
 	}
 	if s, ok := atnStartState.(*StarLoopEntryState); ok && s.precedenceRuleDecision {
-		dfa.precedenceDfa = true
-		dfa.s0 = NewDFAState(-1, NewATNConfigSet(false))
-		dfa.s0.isAcceptState = false
-		dfa.s0.requiresFullContext = false
+		dfa.precedenceDfa.Store(true)
+		s0 := NewDFAState(-1, NewATNConfigSet(false))
+		s0.isAcceptState = false
+		s0.requiresFullContext = false
+		dfa.s0.Store(s0)
 	}
 	return dfa
 }
@@ -53,12 +56,11 @@ func (d *DFA) getPrecedenceStartState(precedence int) *DFAState {
 		panic("only precedence DFAs may contain a precedence start state")
 	}
 
-	// s0.edges is never nil for a precedence DFA
-	if precedence < 0 || precedence >= len(d.getS0().getEdges()) {
+	s0 := d.getS0()
+	if s0 == nil {
 		return nil
 	}
-
-	return d.getS0().getIthEdge(precedence)
+	return s0.getExistingEdge(precedence)
 }
 
 // setPrecedenceStartState sets the start state for the current precedence. d
@@ -76,17 +78,12 @@ func (d *DFA) setPrecedenceStartState(precedence int, startState *DFAState) {
 	// precedence DFA, s0 will be initialized once and not updated again. s0.edges
 	// is never nil for a precedence DFA.
 	s0 := d.getS0()
-	if precedence >= s0.numEdges() {
-		edges := append(s0.getEdges(), make([]*DFAState, precedence+1-s0.numEdges())...)
-		s0.setEdges(edges)
-		d.setS0(s0)
-	}
-
+	s0.growEdgesTo(precedence + 1)
 	s0.setIthEdge(precedence, startState)
 }
 
 func (d *DFA) getPrecedenceDfa() bool {
-	return d.precedenceDfa
+	return d.precedenceDfa.Load()
 }
 
 // setPrecedenceDfa sets whether d is a precedence DFA. If precedenceDfa differs
@@ -101,7 +98,7 @@ func (d *DFA) setPrecedenceDfa(precedenceDfa bool) {
 
 		if precedenceDfa {
 			precedenceState := NewDFAState(-1, NewATNConfigSet(false))
-			precedenceState.setEdges(make([]*DFAState, 0))
+			precedenceState.initEdges(0)
 			precedenceState.isAcceptState = false
 			precedenceState.requiresFullContext = false
 			d.setS0(precedenceState)
@@ -109,7 +106,7 @@ func (d *DFA) setPrecedenceDfa(precedenceDfa bool) {
 			d.setS0(nil)
 		}
 
-		d.precedenceDfa = precedenceDfa
+		d.precedenceDfa.Store(precedenceDfa)
 	}
 }
 
@@ -139,11 +136,11 @@ func (d *DFA) Put(s *DFAState) (*DFAState, bool) {
 }
 
 func (d *DFA) getS0() *DFAState {
-	return d.s0
+	return d.s0.Load()
 }
 
 func (d *DFA) setS0(s *DFAState) {
-	d.s0 = s
+	d.s0.Store(s)
 }
 
 // sortedStates returns the states in d sorted by their state number, or an empty set if d.states is nil.

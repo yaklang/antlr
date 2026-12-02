@@ -130,18 +130,14 @@ func (p *ParserATNSimulator) AdaptivePredict(parser *BaseParser, input TokenStre
 	// Now we are certain to have a specific decision's DFA
 	// But, do we still need an initial state?
 	var s0 *DFAState
-	p.atn.stateMu.RLock()
 	if dfa.getPrecedenceDfa() {
-		p.atn.edgeMu.RLock()
 		// the start state for a precedence DFA depends on the current
 		// parser precedence, and is provided by a DFA method.
 		s0 = dfa.getPrecedenceStartState(p.parser.GetPrecedence())
-		p.atn.edgeMu.RUnlock()
 	} else {
 		// the start state for a "regular" DFA is just s0
 		s0 = dfa.getS0()
 	}
-	p.atn.stateMu.RUnlock()
 
 	if s0 == nil {
 		if outerContext == nil {
@@ -163,7 +159,7 @@ func (p *ParserATNSimulator) AdaptivePredict(parser *BaseParser, input TokenStre
 			// appropriate start state for the precedence level rather
 			// than simply setting DFA.s0.
 			//
-			dfa.s0.configs = s0Closure
+			dfa.getS0().configs = s0Closure
 			s0Closure = p.applyPrecedenceFilter(s0Closure)
 			s0 = p.addDFAState(dfa, NewDFAState(-1, s0Closure))
 			p.atn.edgeMu.Lock()
@@ -330,17 +326,7 @@ func (p *ParserATNSimulator) execATN(dfa *DFA, s0 *DFAState, input TokenStream, 
 // already cached
 
 func (p *ParserATNSimulator) getExistingTargetState(previousD *DFAState, t int) *DFAState {
-	if t+1 < 0 {
-		return nil
-	}
-
-	p.atn.edgeMu.RLock()
-	defer p.atn.edgeMu.RUnlock()
-	edges := previousD.getEdges()
-	if edges == nil || t+1 >= len(edges) {
-		return nil
-	}
-	return previousD.getIthEdge(t + 1)
+	return previousD.getExistingEdge(t + 1)
 }
 
 // Compute a target state for an edge in the DFA, and attempt to add the
@@ -1567,8 +1553,8 @@ func (p *ParserATNSimulator) addDFAEdge(dfa *DFA, from *DFAState, t int, to *DFA
 		return to
 	}
 	p.atn.edgeMu.Lock()
-	if from.getEdges() == nil {
-		from.setEdges(make([]*DFAState, p.atn.maxTokenType+1+1))
+	if !from.hasEdges() {
+		from.initEdges(p.atn.maxTokenType + 1 + 1)
 	}
 	from.setIthEdge(t+1, to) // connect
 	p.atn.edgeMu.Unlock()

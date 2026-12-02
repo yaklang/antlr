@@ -117,7 +117,7 @@ func (prc *BaseParserRuleContext) ExitRule(_ ParseTreeListener) {
 // * Does not set parent link other add methods do that
 func (prc *BaseParserRuleContext) addTerminalNodeChild(child TerminalNode) TerminalNode {
 	if prc.children == nil {
-		prc.children = make([]Tree, 0)
+		prc.children = make([]Tree, 0, 4)
 	}
 	if child == nil {
 		panic("Child may not be null")
@@ -129,7 +129,7 @@ func (prc *BaseParserRuleContext) addTerminalNodeChild(child TerminalNode) Termi
 //go:noinline
 func (prc *BaseParserRuleContext) AddChild(child RuleContext) RuleContext {
 	if prc.children == nil {
-		prc.children = make([]Tree, 0)
+		prc.children = make([]Tree, 0, 4)
 	}
 	if child == nil {
 		panic("Child may not be null")

@@ -111,7 +111,7 @@ func (p *BaseParser) reset() {
 	p.ctx = nil
 	p._SyntaxErrors = 0
 	p.SetTrace(nil)
-	p.precedenceStack = make([]int, 0)
+	p.precedenceStack = p.precedenceStack[:0]
 	p.precedenceStack.Push(0)
 	if p.Interpreter != nil {
 		p.Interpreter.reset()

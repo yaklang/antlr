@@ -68,7 +68,8 @@ func (c *CommonTokenStream) Release(_ int) {}
 
 func (c *CommonTokenStream) Reset() {
 	c.fetchedEOF = false
-	c.tokens = make([]Token, 0)
+	clear(c.tokens)
+	c.tokens = c.tokens[:0]
 	c.Seek(0)
 }
 
@@ -196,7 +197,8 @@ func (c *CommonTokenStream) GetTokenSource() TokenSource {
 // SetTokenSource resets the c token stream by setting its token source.
 func (c *CommonTokenStream) SetTokenSource(tokenSource TokenSource) {
 	c.tokenSource = tokenSource
-	c.tokens = make([]Token, 0)
+	clear(c.tokens)
+	c.tokens = c.tokens[:0]
 	c.index = -1
 	c.fetchedEOF = false
 }
