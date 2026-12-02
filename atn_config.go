@@ -19,14 +19,15 @@ const (
 // state. The semantic context is the tree of semantic predicates encountered
 // before reaching an ATN state.
 type ATNConfig struct {
-	precedenceFilterSuppressed     bool
+	// Keep pointers together and pack the three flags into one machine word.
 	state                          ATNState
-	alt                            int
-	context                        *PredictionContext
 	semanticContext                SemanticContext
-	reachesIntoOuterContext        int
-	cType                          int // lexerConfig or parserConfig
+	context                        *PredictionContext
 	lexerActionExecutor            *LexerActionExecutor
+	alt                            int
+	reachesIntoOuterContext        int
+	cType                          uint8 // lexerConfig or parserConfig
+	precedenceFilterSuppressed     bool
 	passedThroughNonGreedyDecision bool
 }
 
@@ -95,6 +96,14 @@ func (a *ATNConfig) getPrecedenceFilterSuppressed() bool {
 
 func (a *ATNConfig) setPrecedenceFilterSuppressed(v bool) {
 	a.precedenceFilterSuppressed = v
+}
+
+func (a *ATNConfig) clone() *ATNConfig {
+	if a == nil {
+		return nil
+	}
+	c := *a
+	return &c
 }
 
 // GetState returns the ATN state associated with this configuration
@@ -311,15 +320,12 @@ func (a *ATNConfig) LEquals(other Collectable[*ATNConfig]) bool {
 		return false
 	}
 
-	switch {
-	case a.lexerActionExecutor == nil && otherT.lexerActionExecutor == nil:
-		return true
-	case a.lexerActionExecutor != nil && otherT.lexerActionExecutor != nil:
-		if !a.lexerActionExecutor.Equals(otherT.lexerActionExecutor) {
+	if a.lexerActionExecutor == nil {
+		if otherT.lexerActionExecutor != nil {
 			return false
 		}
-	default:
-		return false // One but not both, are nil
+	} else if otherT.lexerActionExecutor == nil || !a.lexerActionExecutor.Equals(otherT.lexerActionExecutor) {
+		return false
 	}
 
 	return a.PEquals(otherT)

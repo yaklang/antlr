@@ -54,3 +54,126 @@ func (c *CommonTokenFactory) createThin(ttype int, text string) Token {
 
 	return t
 }
+
+// ArenaTokenFactory allocates CommonToken values out of reusable contiguous
+// slabs to avoid per-token heap allocations on large lexing runs. Emitted
+// tokens remain *CommonToken values and are safe to type-assert as such.
+//
+// Use a separate factory per concurrent lexer. Call Reset only after all
+// tokens from the previous input are no longer needed.
+type ArenaTokenFactory struct {
+	slabs    [][]CommonToken
+	slabIdx  int
+	offset   int
+	slabSize int
+	copyText bool
+}
+
+// NewArenaTokenFactory returns a slab-backed TokenFactory. When slabSize <= 0,
+// a default initial slab capacity of 512 tokens is used.
+func NewArenaTokenFactory(slabSize int) *ArenaTokenFactory {
+	if slabSize <= 0 {
+		slabSize = 512
+	}
+	return &ArenaTokenFactory{
+		slabSize: slabSize,
+	}
+}
+
+// SetCopyText configures whether token text is eagerly copied from CharStream
+// when Create receives an empty text argument.
+func (a *ArenaTokenFactory) SetCopyText(copyText bool) {
+	a.copyText = copyText
+}
+
+const maxRetainedArenaTokens = 4096
+
+// Reset clears populated slots in previously used slabs and rewinds the arena
+// cursor so backing slabs can be reused without retaining unbounded references.
+func (a *ArenaTokenFactory) Reset() {
+	for i := 0; i < len(a.slabs); i++ {
+		used := len(a.slabs[i])
+		if i == a.slabIdx {
+			used = a.offset
+		} else if i > a.slabIdx {
+			break
+		}
+		if used > 0 {
+			clear(a.slabs[i][:used])
+		}
+	}
+	if len(a.slabs) > 1 {
+		totalSlots := 0
+		keep := len(a.slabs)
+		for i := 0; i < len(a.slabs); i++ {
+			totalSlots += len(a.slabs[i])
+			if totalSlots >= maxRetainedArenaTokens {
+				keep = i + 1
+				break
+			}
+		}
+		if keep < len(a.slabs) {
+			clear(a.slabs[keep:])
+			a.slabs = a.slabs[:keep]
+		}
+	}
+	a.slabIdx = 0
+	a.offset = 0
+}
+
+func (a *ArenaTokenFactory) alloc() *CommonToken {
+	if a.slabIdx < len(a.slabs) {
+		slab := a.slabs[a.slabIdx]
+		if a.offset < len(slab) {
+			t := &slab[a.offset]
+			a.offset++
+			return t
+		}
+		a.slabIdx++
+		a.offset = 0
+		if a.slabIdx < len(a.slabs) {
+			slab = a.slabs[a.slabIdx]
+			t := &slab[0]
+			a.offset = 1
+			return t
+		}
+	}
+	nextCap := a.slabSize
+	if nextCap <= 0 {
+		nextCap = 512
+	}
+	if n := len(a.slabs); n > 0 {
+		prev := len(a.slabs[n-1]) * 2
+		if prev > 4096 {
+			prev = 4096
+		}
+		if prev > nextCap {
+			nextCap = prev
+		}
+	}
+	slab := make([]CommonToken, nextCap)
+	a.slabs = append(a.slabs, slab)
+	a.slabIdx = len(a.slabs) - 1
+	a.offset = 1
+	return &slab[0]
+}
+
+func (a *ArenaTokenFactory) Create(source *TokenSourceCharStreamPair, ttype int, text string, channel, start, stop, line, column int) Token {
+	t := a.alloc()
+	t.source = source
+	t.tokenType = ttype
+	t.channel = channel
+	t.start = start
+	t.stop = stop
+	t.tokenIndex = -1
+	t.line = line
+	t.column = column
+	if text != "" {
+		t.text = text
+	} else if a.copyText && source != nil && source.charStream != nil {
+		t.text = source.charStream.GetTextFromInterval(NewInterval(start, stop))
+	} else {
+		t.text = ""
+	}
+	return t
+}

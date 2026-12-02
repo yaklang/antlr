@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"sync/atomic"
+	"unsafe"
 )
 
 // Constants for serialization.
@@ -59,7 +61,8 @@ type ATNState interface {
 }
 
 type BaseATNState struct {
-	// NextTokenWithinRule caches lookahead during parsing. Not used during construction.
+	// NextTokenWithinRule caches lookahead during parsing. Use the accessors
+	// when sharing the state between parsers.
 	NextTokenWithinRule *IntervalSet
 
 	// atn is the current ATN.
@@ -122,11 +125,13 @@ func (as *BaseATNState) SetStateNumber(stateNumber int) {
 }
 
 func (as *BaseATNState) GetNextTokenWithinRule() *IntervalSet {
-	return as.NextTokenWithinRule
+	// Keep the exported *IntervalSet as the single cache slot. A fully built
+	// set published by the setter can be read without taking the ATN lock.
+	return (*IntervalSet)(atomic.LoadPointer((*unsafe.Pointer)(unsafe.Pointer(&as.NextTokenWithinRule))))
 }
 
 func (as *BaseATNState) SetNextTokenWithinRule(v *IntervalSet) {
-	as.NextTokenWithinRule = v
+	atomic.StorePointer((*unsafe.Pointer)(unsafe.Pointer(&as.NextTokenWithinRule)), unsafe.Pointer(v))
 }
 
 func (as *BaseATNState) Hash() int {

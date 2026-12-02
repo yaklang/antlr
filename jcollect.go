@@ -5,9 +5,9 @@ package antlr
 // can be found in the LICENSE.txt file in the project root.
 
 import (
-	"container/list"
 	"runtime/debug"
 	"sort"
+	"sync"
 )
 
 // Collectable is an interface that a struct should implement if it is to be
@@ -393,7 +393,11 @@ func (m *JMap[K, V, C]) Delete(key K) {
 }
 
 func (m *JMap[K, V, C]) Clear() {
-	m.store = make(map[int][]entry[K, V])
+	clear(m.store)
+	m.len = 0
+	if collectStats && m.stats != nil {
+		m.stats.CurSize = 0
+	}
 }
 
 type JPCMap struct {
@@ -478,20 +482,33 @@ func (pcm *JPCMap) Put(k1, k2, v *PredictionContext) {
 	}
 }
 
+const (
+	jpc2InitCap    = 256
+	jpc2MaxRetain  = 65536
+	jpc2Singletons = 1024
+)
+
+type jpcSingletonEntry struct {
+	parent      *PredictionContext
+	returnState int
+	result      *PredictionContext
+}
+
 type JPCMap2 struct {
-	store map[int][]JPCEntry
-	size  int
-	stats *JStatRec
+	buckets    []JPCEntry
+	used       []int32
+	size       int
+	singletons []jpcSingletonEntry
+	stats      *JStatRec
 }
 
 type JPCEntry struct {
 	k1, k2, v *PredictionContext
+	hash      uint32
 }
 
 func NewJPCMap2(cType CollectionSource, desc string) *JPCMap2 {
-	m := &JPCMap2{
-		store: make(map[int][]JPCEntry, 1000),
-	}
+	m := &JPCMap2{}
 	if collectStats {
 		m.stats = &JStatRec{
 			Source:      cType,
@@ -510,25 +527,131 @@ func dHash(k1, k2 *PredictionContext) int {
 	return k1.cachedHash*31 + k2.cachedHash
 }
 
+func mixJPC2Hash(h int) uint32 {
+	x := uint32(h)
+	x ^= x >> 16
+	x *= 0x85ebca6b
+	x ^= x >> 13
+	x *= 0xc2b2ae35
+	x ^= x >> 16
+	return x
+}
+
+func (pcm *JPCMap2) Reset() {
+	if pcm == nil {
+		return
+	}
+	if len(pcm.buckets) > jpc2MaxRetain {
+		pcm.buckets = nil
+		pcm.used = nil
+	} else if pcm.size > 0 {
+		if len(pcm.used) > 0 && len(pcm.used)*4 < len(pcm.buckets) {
+			for _, idx := range pcm.used {
+				pcm.buckets[idx] = JPCEntry{}
+			}
+		} else {
+			clear(pcm.buckets)
+		}
+		pcm.used = pcm.used[:0]
+	}
+	pcm.size = 0
+	if collectStats && pcm.stats != nil {
+		pcm.stats.CurSize = 0
+	}
+}
+
+func (pcm *JPCMap2) ClearAll() {
+	if pcm == nil {
+		return
+	}
+	pcm.Reset()
+	if len(pcm.singletons) > 0 {
+		clear(pcm.singletons)
+	}
+}
+
+func (pcm *JPCMap2) getOrCreateSingleton(parent *PredictionContext, returnState int) *PredictionContext {
+	if returnState == BasePredictionContextEmptyReturnState && parent == nil {
+		return BasePredictionContextEMPTY
+	}
+	if pcm == nil {
+		return SingletonBasePredictionContextCreate(parent, returnState)
+	}
+	if pcm.singletons == nil {
+		pcm.singletons = make([]jpcSingletonEntry, jpc2Singletons)
+	}
+	h := uint32(returnState) * 0x9e3779b1
+	if parent != nil {
+		h ^= uint32(parent.cachedHash) * 0x85ebca6b
+	}
+	slot := (h ^ (h >> 16)) & (jpc2Singletons - 1)
+	e := &pcm.singletons[slot]
+	if e.result != nil && e.returnState == returnState && (e.parent == parent || (e.parent != nil && parent != nil && e.parent.cachedHash == parent.cachedHash && e.parent.Equals(parent))) {
+		return e.result
+	}
+	res := SingletonBasePredictionContextCreate(parent, returnState)
+	e.parent = parent
+	e.returnState = returnState
+	e.result = res
+	return res
+}
+
+func (pcm *JPCMap2) grow(newCap int) {
+	old := pcm.buckets
+	buckets := make([]JPCEntry, newCap)
+	mask := uint32(newCap - 1)
+	used := pcm.used[:0]
+	for i := range old {
+		e := old[i]
+		if e.k1 == nil {
+			continue
+		}
+		idx := e.hash & mask
+		for buckets[idx].k1 != nil {
+			idx = (idx + 1) & mask
+		}
+		buckets[idx] = e
+		used = append(used, int32(idx))
+	}
+	pcm.buckets = buckets
+	pcm.used = used
+}
+
 func (pcm *JPCMap2) Get(k1, k2 *PredictionContext) (*PredictionContext, bool) {
 	if collectStats {
 		pcm.stats.Gets++
 	}
+	n := len(pcm.buckets)
+	if n == 0 {
+		if collectStats {
+			pcm.stats.GetNoEnt++
+		}
+		return nil, false
+	}
 
-	h := dHash(k1, k2)
+	hv := mixJPC2Hash(dHash(k1, k2))
+	mask := uint32(n - 1)
+	idx := hv & mask
 	var hClash bool
-	for _, e := range pcm.store[h] {
-		hClash = true
-		if e.k1.Equals(k1) && e.k2.Equals(k2) {
+	for {
+		e := pcm.buckets[idx]
+		if e.k1 == nil {
+			break
+		}
+		if e.hash == hv && (e.k1 == k1 || e.k1.Equals(k1)) && (e.k2 == k2 || e.k2.Equals(k2)) {
 			if collectStats {
 				pcm.stats.GetHits++
-				pcm.stats.GetHashConflicts++
+				if hClash {
+					pcm.stats.GetHashConflicts++
+				}
 			}
 			return e.v, true
 		}
+		hClash = true
 		if collectStats {
 			pcm.stats.GetMisses++
 		}
+		idx = (idx + 1) & mask
 	}
 	if collectStats {
 		if hClash {
@@ -543,35 +666,48 @@ func (pcm *JPCMap2) Put(k1, k2, v *PredictionContext) (*PredictionContext, bool)
 	if collectStats {
 		pcm.stats.Puts++
 	}
-	h := dHash(k1, k2)
+	if len(pcm.buckets) == 0 {
+		pcm.buckets = make([]JPCEntry, jpc2InitCap)
+	} else if (pcm.size+1)*10 >= len(pcm.buckets)*7 {
+		pcm.grow(len(pcm.buckets) * 2)
+	}
+
+	hv := mixJPC2Hash(dHash(k1, k2))
+	mask := uint32(len(pcm.buckets) - 1)
+	idx := hv & mask
 	var hClash bool
-	for _, e := range pcm.store[h] {
-		hClash = true
-		if e.k1.Equals(k1) && e.k2.Equals(k2) {
+	for {
+		e := pcm.buckets[idx]
+		if e.k1 == nil {
+			pcm.buckets[idx] = JPCEntry{k1: k1, k2: k2, v: v, hash: hv}
+			pcm.used = append(pcm.used, int32(idx))
+			pcm.size++
+			if collectStats {
+				if hClash {
+					pcm.stats.PutHashConflicts++
+				}
+				pcm.stats.CurSize = pcm.size
+				if pcm.size > pcm.stats.MaxSize {
+					pcm.stats.MaxSize = pcm.size
+				}
+			}
+			return nil, false
+		}
+		if e.hash == hv && (e.k1 == k1 || e.k1.Equals(k1)) && (e.k2 == k2 || e.k2.Equals(k2)) {
 			if collectStats {
 				pcm.stats.PutHits++
-				pcm.stats.PutHashConflicts++
+				if hClash {
+					pcm.stats.PutHashConflicts++
+				}
 			}
 			return e.v, true
 		}
+		hClash = true
 		if collectStats {
 			pcm.stats.PutMisses++
 		}
+		idx = (idx + 1) & mask
 	}
-	if collectStats {
-		if hClash {
-			pcm.stats.PutHashConflicts++
-		}
-	}
-	pcm.store[h] = append(pcm.store[h], JPCEntry{k1, k2, v})
-	pcm.size++
-	if collectStats {
-		pcm.stats.CurSize = pcm.size
-		if pcm.size > pcm.stats.MaxSize {
-			pcm.stats.MaxSize = pcm.size
-		}
-	}
-	return nil, false
 }
 
 type VisitEntry struct {
@@ -584,14 +720,22 @@ type VisitRecord struct {
 	stats *JStatRec
 }
 
-type VisitList struct {
-	cache *list.List
-	lock  RWMutex
-}
-
-var visitListPool = VisitList{
-	cache: list.New(),
-	lock:  RWMutex{},
+var visitRecordPool = sync.Pool{
+	New: func() any {
+		vr := &VisitRecord{
+			store: make(map[*PredictionContext]*PredictionContext, 16),
+		}
+		if collectStats {
+			vr.stats = &JStatRec{
+				Source:      PredictionContextCacheCollection,
+				Description: "VisitRecord",
+			}
+			if runtimeConfig.statsTraceStacks {
+				vr.stats.CreateStack = debug.Stack()
+			}
+		}
+		return vr
+	},
 }
 
 // NewVisitRecord returns a new VisitRecord instance from the pool if available.
@@ -600,39 +744,38 @@ var visitListPool = VisitList{
 // which means is the key the same reference to an object rather than is it .equals() to another
 // object.
 func NewVisitRecord() *VisitRecord {
-	visitListPool.lock.Lock()
-	el := visitListPool.cache.Front()
-	defer visitListPool.lock.Unlock()
-	var vr *VisitRecord
-	if el == nil {
-		vr = &VisitRecord{
-			store: make(map[*PredictionContext]*PredictionContext),
-		}
-		if collectStats {
+	vr := visitRecordPool.Get().(*VisitRecord)
+	if vr.store == nil {
+		vr.store = make(map[*PredictionContext]*PredictionContext, 16)
+	}
+	if collectStats {
+		if vr.stats == nil {
 			vr.stats = &JStatRec{
 				Source:      PredictionContextCacheCollection,
 				Description: "VisitRecord",
 			}
-			// Track where we created it from  if we are being asked to do so
 			if runtimeConfig.statsTraceStacks {
 				vr.stats.CreateStack = debug.Stack()
 			}
 		}
-	} else {
-		vr = el.Value.(*VisitRecord)
-		visitListPool.cache.Remove(el)
-		vr.store = make(map[*PredictionContext]*PredictionContext)
-	}
-	if collectStats {
 		Statistics.AddJStatRec(vr.stats)
 	}
 	return vr
 }
 
+const maxRetainedVisitRecordEntries = 4096
+
 func (vr *VisitRecord) Release() {
+	if vr == nil {
+		return
+	}
 	vr.len = 0
-	vr.store = nil
-	if collectStats {
+	if len(vr.store) > maxRetainedVisitRecordEntries {
+		vr.store = nil
+	} else {
+		clear(vr.store)
+	}
+	if collectStats && vr.stats != nil {
 		vr.stats.MaxSize = 0
 		vr.stats.CurSize = 0
 		vr.stats.Gets = 0
@@ -646,9 +789,7 @@ func (vr *VisitRecord) Release() {
 		vr.stats.PutHashConflicts = 0
 		vr.stats.MaxSlotSize = 0
 	}
-	visitListPool.lock.Lock()
-	visitListPool.cache.PushBack(vr)
-	visitListPool.lock.Unlock()
+	visitRecordPool.Put(vr)
 }
 
 func (vr *VisitRecord) Get(k *PredictionContext) (*PredictionContext, bool) {

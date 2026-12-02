@@ -73,48 +73,57 @@ func wordsNeeded(bit int) int {
 }
 
 type BitSet struct {
-	data []uint64
+	word0    uint64
+	overflow []uint64
 }
 
 // NewBitSet creates a new bitwise set
-// TODO: See if we can replace with the standard library's BitSet
 func NewBitSet() *BitSet {
 	return &BitSet{}
 }
 
 func (b *BitSet) add(value int) {
-	idx := indexForBit(value)
-	if idx >= len(b.data) {
-		size := wordsNeeded(value)
-		data := make([]uint64, size)
-		copy(data, b.data)
-		b.data = data
+	if uint(value) < bitsPerWord {
+		b.word0 |= uint64(1) << uint(value)
+		return
 	}
-	b.data[idx] |= maskForBit(value)
+	idx := indexForBit(value) - 1
+	if idx >= len(b.overflow) {
+		data := make([]uint64, idx+1)
+		copy(data, b.overflow)
+		b.overflow = data
+	}
+	b.overflow[idx] |= maskForBit(value)
 }
 
 func (b *BitSet) clear(index int) {
-	idx := indexForBit(index)
-	if idx >= len(b.data) {
+	if uint(index) < bitsPerWord {
+		b.word0 &^= uint64(1) << uint(index)
 		return
 	}
-	b.data[idx] &= ^maskForBit(index)
+	idx := indexForBit(index) - 1
+	if idx >= len(b.overflow) {
+		return
+	}
+	b.overflow[idx] &= ^maskForBit(index)
 }
 
 func (b *BitSet) or(set *BitSet) {
-	// Get min size necessary to represent the bits in both sets.
-	bLen := b.minLen()
-	setLen := set.minLen()
-	maxLen := intMax(bLen, setLen)
-	if maxLen > len(b.data) {
-		// Increase the size of len(b.data) to represent the bits in both sets.
-		data := make([]uint64, maxLen)
-		copy(data, b.data)
-		b.data = data
+	if set == nil {
+		return
 	}
-	// len(b.data) is at least setLen.
-	for i := 0; i < setLen; i++ {
-		b.data[i] |= set.data[i]
+	b.word0 |= set.word0
+	setOvrLen := set.overflowMinLen()
+	if setOvrLen == 0 {
+		return
+	}
+	if setOvrLen > len(b.overflow) {
+		data := make([]uint64, setOvrLen)
+		copy(data, b.overflow)
+		b.overflow = data
+	}
+	for i := 0; i < setOvrLen; i++ {
+		b.overflow[i] |= set.overflow[i]
 	}
 }
 
@@ -123,26 +132,32 @@ func (b *BitSet) remove(value int) {
 }
 
 func (b *BitSet) contains(value int) bool {
-	idx := indexForBit(value)
-	if idx >= len(b.data) {
+	if uint(value) < bitsPerWord {
+		return (b.word0 & (uint64(1) << uint(value))) != 0
+	}
+	idx := indexForBit(value) - 1
+	if idx >= len(b.overflow) {
 		return false
 	}
-	return (b.data[idx] & maskForBit(value)) != 0
+	return (b.overflow[idx] & maskForBit(value)) != 0
 }
 
 func (b *BitSet) minValue() int {
-	for i, v := range b.data {
+	if b.word0 != 0 {
+		return bits.TrailingZeros64(b.word0)
+	}
+	for i, v := range b.overflow {
 		if v == 0 {
 			continue
 		}
-		return i*bitsPerWord + bits.TrailingZeros64(v)
+		return (i+1)*bitsPerWord + bits.TrailingZeros64(v)
 	}
 	return 2147483647
 }
 
 func (b *BitSet) equals(other interface{}) bool {
 	otherBitSet, ok := other.(*BitSet)
-	if !ok {
+	if !ok || otherBitSet == nil {
 		return false
 	}
 
@@ -150,18 +165,21 @@ func (b *BitSet) equals(other interface{}) bool {
 		return true
 	}
 
-	// We only compare set bits, so we cannot rely on the two slices having the same size. Its
-	// possible for two BitSets to have different slice lengths but the same set bits. So we only
-	// compare the relevant words and ignore the trailing zeros.
-	bLen := b.minLen()
-	otherLen := otherBitSet.minLen()
-
-	if bLen != otherLen {
+	if b.word0 != otherBitSet.word0 {
 		return false
 	}
 
-	for i := 0; i < bLen; i++ {
-		if b.data[i] != otherBitSet.data[i] {
+	// We only compare set bits, so we cannot rely on the two slices having the same size. It's
+	// possible for two BitSets to have different slice lengths but the same set bits.
+	bOvrLen := b.overflowMinLen()
+	otherOvrLen := otherBitSet.overflowMinLen()
+
+	if bOvrLen != otherOvrLen {
+		return false
+	}
+
+	for i := 0; i < bOvrLen; i++ {
+		if b.overflow[i] != otherBitSet.overflow[i] {
 			return false
 		}
 	}
@@ -169,18 +187,28 @@ func (b *BitSet) equals(other interface{}) bool {
 	return true
 }
 
-func (b *BitSet) minLen() int {
-	for i := len(b.data); i > 0; i-- {
-		if b.data[i-1] != 0 {
+func (b *BitSet) overflowMinLen() int {
+	for i := len(b.overflow); i > 0; i-- {
+		if b.overflow[i-1] != 0 {
 			return i
 		}
 	}
 	return 0
 }
 
+func (b *BitSet) minLen() int {
+	if ovr := b.overflowMinLen(); ovr > 0 {
+		return 1 + ovr
+	}
+	if b.word0 != 0 {
+		return 1
+	}
+	return 0
+}
+
 func (b *BitSet) length() int {
-	cnt := 0
-	for _, val := range b.data {
+	cnt := bits.OnesCount64(b.word0)
+	for _, val := range b.overflow {
 		cnt += bits.OnesCount64(val)
 	}
 	return cnt
@@ -189,11 +217,17 @@ func (b *BitSet) length() int {
 func (b *BitSet) String() string {
 	vals := make([]string, 0, b.length())
 
-	for i, v := range b.data {
-		for v != 0 {
-			n := bits.TrailingZeros64(v)
-			vals = append(vals, strconv.Itoa(i*bitsPerWord+n))
-			v &= ^(uint64(1) << n)
+	v := b.word0
+	for v != 0 {
+		n := bits.TrailingZeros64(v)
+		vals = append(vals, strconv.Itoa(n))
+		v &= ^(uint64(1) << n)
+	}
+	for i, ov := range b.overflow {
+		for ov != 0 {
+			n := bits.TrailingZeros64(ov)
+			vals = append(vals, strconv.Itoa((i+1)*bitsPerWord+n))
+			ov &= ^(uint64(1) << n)
 		}
 	}
 
@@ -373,7 +407,11 @@ func pcSliceEqual(s1, s2 []*PredictionContext) bool {
 		return true
 	}
 	for i, v := range s1 {
-		if !v.Equals(s2[i]) {
+		o := s2[i]
+		if v == o {
+			continue
+		}
+		if v == nil || o == nil || !v.Equals(o) {
 			return false
 		}
 	}

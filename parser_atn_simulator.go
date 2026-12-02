@@ -40,16 +40,164 @@ func (c *ClosureBusy) Put(config *ATNConfig) (*ATNConfig, bool) {
 	return c.bMap.Put(config)
 }
 
+const (
+	closureBusyInitCap = 128
+	closureBusyMaxCap  = 2048
+	rulePushCacheSize  = 2048
+)
+
+type closureBusyEntry struct {
+	stateNum int
+	alt      int
+	semCtx   SemanticContext
+	gen      uint32
+}
+
+type closureBusyTable struct {
+	slots []closureBusyEntry
+	used  int
+	gen   uint32
+}
+
+func (t *closureBusyTable) reset() {
+	if len(t.slots) > closureBusyMaxCap {
+		t.slots = nil
+		t.used = 0
+		t.gen = 1
+		return
+	}
+	t.used = 0
+	t.gen++
+	if t.gen == 0 {
+		clear(t.slots)
+		t.gen = 1
+	}
+}
+
+func (t *closureBusyTable) hashKey(sn, alt int, semCtx SemanticContext) uint32 {
+	h := uint32(7)
+	h = 31*h + uint32(sn)
+	h = 31*h + uint32(alt)
+	h = 31*h + uint32(semCtx.Hash())
+	h ^= h >> 16
+	h *= 0x85ebca6b
+	h ^= h >> 13
+	return h
+}
+
+func (t *closureBusyTable) grow(newCap int) {
+	old := t.slots
+	slots := make([]closureBusyEntry, newCap)
+	mask := uint32(newCap - 1)
+	gen := t.gen
+	for i := range old {
+		e := old[i]
+		if e.gen != gen {
+			continue
+		}
+		idx := t.hashKey(e.stateNum, e.alt, e.semCtx) & mask
+		for slots[idx].gen == gen {
+			idx = (idx + 1) & mask
+		}
+		slots[idx] = e
+	}
+	t.slots = slots
+}
+
+func (t *closureBusyTable) put(state ATNState, alt int, semCtx SemanticContext) bool {
+	if t.slots == nil {
+		t.slots = make([]closureBusyEntry, closureBusyInitCap)
+		if t.gen == 0 {
+			t.gen = 1
+		}
+	} else if (t.used+1)*10 >= len(t.slots)*7 {
+		t.grow(len(t.slots) * 2)
+	}
+	sn := state.GetStateNumber()
+	mask := uint32(len(t.slots) - 1)
+	idx := t.hashKey(sn, alt, semCtx) & mask
+	gen := t.gen
+	for {
+		e := t.slots[idx]
+		if e.gen != gen {
+			t.slots[idx] = closureBusyEntry{stateNum: sn, alt: alt, semCtx: semCtx, gen: gen}
+			t.used++
+			return false
+		}
+		if e.stateNum == sn && e.alt == alt && (e.semCtx == semCtx || e.semCtx.Equals(semCtx)) {
+			return true
+		}
+		idx = (idx + 1) & mask
+	}
+}
+
+type rulePushEntry struct {
+	parent      *PredictionContext
+	returnState int
+	result      *PredictionContext
+}
+
+type rulePushCache struct {
+	slots [rulePushCacheSize]rulePushEntry
+	used  bool
+}
+
+func (c *rulePushCache) reset() {
+	if c.used {
+		clear(c.slots[:])
+		c.used = false
+	}
+}
+
+func (c *rulePushCache) getOrCreate(parent *PredictionContext, returnState int) *PredictionContext {
+	if returnState == BasePredictionContextEmptyReturnState && parent == nil {
+		return BasePredictionContextEMPTY
+	}
+	h := uint32(returnState) * 0x9e3779b1
+	if parent != nil {
+		h ^= uint32(parent.cachedHash) * 0x85ebca6b
+	}
+	slot := (h ^ (h >> 16)) & (rulePushCacheSize - 1)
+	e := &c.slots[slot]
+	if e.result != nil && e.returnState == returnState && (e.parent == parent || (e.parent != nil && parent != nil && e.parent.cachedHash == parent.cachedHash && e.parent.Equals(parent))) {
+		return e.result
+	}
+	res := SingletonBasePredictionContextCreate(parent, returnState)
+	e.parent = parent
+	e.returnState = returnState
+	e.result = res
+	c.used = true
+	return res
+}
+
+type altSubsetEntry struct {
+	stateNum int
+	ctx      *PredictionContext
+	minAlt   int
+	gen      uint32
+}
+
+type altSubsetTable struct {
+	slots   []altSubsetEntry
+	indices []int
+	gen     uint32
+}
+
 type ParserATNSimulator struct {
 	BaseATNSimulator
 
-	parser         Parser
-	predictionMode int
-	input          TokenStream
-	startIndex     int
-	dfa            *DFA
-	mergeCache     *JPCMap2
-	outerContext   ParserRuleContext
+	parser           Parser
+	predictionMode   int
+	input            TokenStream
+	startIndex       int
+	dfa              *DFA
+	mergeCache       *JPCMap2
+	outerContext     ParserRuleContext
+	closureBusy      closureBusyTable
+	rulePushCache    rulePushCache
+	altSubsetScratch altSubsetTable
+	fcSets           [3]ATNConfigSet
+	fcArena          atnConfigArena
 }
 
 //goland:noinspection GoUnusedExportedFunction
@@ -93,6 +241,68 @@ func (p *ParserATNSimulator) SetPredictionMode(v int) {
 }
 
 func (p *ParserATNSimulator) reset() {
+	p.rulePushCache.reset()
+	p.fcArena.reset()
+	if p.mergeCache != nil {
+		p.mergeCache.ClearAll()
+	}
+}
+
+func (p *ParserATNSimulator) DetachCaches() {
+	p.BaseATNSimulator.DetachCaches()
+	p.reset()
+	p.mergeCache = nil
+	p.closureBusy.slots = nil
+	p.altSubsetScratch.slots = nil
+	p.fcArena.chunks = nil
+	for i := range p.fcSets {
+		p.fcSets[i].configs = nil
+		p.fcSets[i].lookup = nil
+		p.fcSets[i].arena = nil
+	}
+}
+
+func (p *ParserATNSimulator) needsClonedReportSet() bool {
+	if br, ok := p.parser.(interface{ hasCustomErrorListener() bool }); ok {
+		return br.hasCustomErrorListener()
+	}
+	return true
+}
+
+func (p *ParserATNSimulator) allocTransientConfigSet(fullCtx bool, excludeA, excludeB *ATNConfigSet) *ATNConfigSet {
+	if !fullCtx || runtimeConfig.parserATNSimulatorDebug {
+		return NewATNConfigSet(fullCtx)
+	}
+	for i := range p.fcSets {
+		s := &p.fcSets[i]
+		if s != excludeA && s != excludeB {
+			s.resetForReuse(true, &p.fcArena)
+			return s
+		}
+	}
+	return NewATNConfigSet(fullCtx)
+}
+
+func (p *ParserATNSimulator) materializeTransientSet(s *ATNConfigSet) *ATNConfigSet {
+	for i := range p.fcSets {
+		if s == &p.fcSets[i] {
+			return s.cloneSet()
+		}
+	}
+	return s
+}
+
+func (p *ParserATNSimulator) cachedRuleContextPC(outerContext RuleContext) *PredictionContext {
+	if outerContext == nil {
+		outerContext = ParserRuleContextEmpty
+	}
+	if outerContext.GetParent() == nil || outerContext == ParserRuleContextEmpty {
+		return BasePredictionContextEMPTY
+	}
+	parent := p.cachedRuleContextPC(outerContext.GetParent().(RuleContext))
+	state := p.atn.states[outerContext.GetInvokingState()]
+	transition := state.GetTransitions()[0]
+	return p.rulePushCache.getOrCreate(parent, transition.(*RuleTransition).followState.GetStateNumber())
 }
 
 //goland:noinspection GoBoolExpressions
@@ -112,16 +322,23 @@ func (p *ParserATNSimulator) AdaptivePredict(parser *BaseParser, input TokenStre
 	m := input.Mark()
 	index := input.Index()
 
+	if p.mergeCache == nil {
+		p.mergeCache = NewJPCMap2(ReachSetCollection, "Merge cache for AdaptivePredict()")
+	} else {
+		p.mergeCache.Reset()
+	}
+
 	defer func() {
 		p.dfa = nil
-		p.mergeCache = nil // whack cache after each prediction
-		// Do not attempt to run a GC now that we're done with the cache as makes the
-		// GC overhead terrible for badly formed grammars and has little effect on well formed
-		// grammars.
-		// I have made some extra effort to try and reduce memory pressure by reusing allocations when
-		// possible. However, it can only have a limited effect. The real solution is to encourage grammar
-		// authors to think more carefully about their grammar and to use the new antlr.stats tag to inspect
-		// what is happening at runtime, along with using the error listener to report ambiguities.
+		p.outerContext = nil
+		p.mergeCache.Reset() // whack cache entries after each prediction while reusing backing slice
+		for i := range p.fcSets {
+			if len(p.fcSets[i].configs) > 0 {
+				clear(p.fcSets[i].configs)
+				p.fcSets[i].configs = p.fcSets[i].configs[:0]
+			}
+		}
+		p.fcArena.reset()
 
 		input.Seek(index)
 		input.Release(m)
@@ -130,18 +347,14 @@ func (p *ParserATNSimulator) AdaptivePredict(parser *BaseParser, input TokenStre
 	// Now we are certain to have a specific decision's DFA
 	// But, do we still need an initial state?
 	var s0 *DFAState
-	p.atn.stateMu.RLock()
 	if dfa.getPrecedenceDfa() {
-		p.atn.edgeMu.RLock()
 		// the start state for a precedence DFA depends on the current
 		// parser precedence, and is provided by a DFA method.
 		s0 = dfa.getPrecedenceStartState(p.parser.GetPrecedence())
-		p.atn.edgeMu.RUnlock()
 	} else {
 		// the start state for a "regular" DFA is just s0
 		s0 = dfa.getS0()
 	}
-	p.atn.stateMu.RUnlock()
 
 	if s0 == nil {
 		if outerContext == nil {
@@ -157,21 +370,25 @@ func (p *ParserATNSimulator) AdaptivePredict(parser *BaseParser, input TokenStre
 
 		p.atn.stateMu.Lock()
 		if dfa.getPrecedenceDfa() {
-			// If p is a precedence DFA, we use applyPrecedenceFilter
-			// to convert the computed start state to a precedence start
-			// state. We then use DFA.setPrecedenceStartState to set the
-			// appropriate start state for the precedence level rather
-			// than simply setting DFA.s0.
-			//
-			dfa.s0.configs = s0Closure
-			s0Closure = p.applyPrecedenceFilter(s0Closure)
-			s0 = p.addDFAState(dfa, NewDFAState(-1, s0Closure))
-			p.atn.edgeMu.Lock()
-			dfa.setPrecedenceStartState(p.parser.GetPrecedence(), s0)
-			p.atn.edgeMu.Unlock()
+			// Re-check under the lock so concurrent parsers share the same start state.
+			if existing := dfa.getPrecedenceStartState(p.parser.GetPrecedence()); existing != nil {
+				s0 = existing
+			} else {
+				// Apply the precedence filter directly to the local s0Closure snapshot
+				// rather than mutating the shared dfa.getS0().configs under concurrent reads.
+				s0Closure = p.applyPrecedenceFilter(s0Closure)
+				s0 = p.addDFAState(dfa, NewDFAState(-1, s0Closure))
+				p.atn.edgeMu.Lock()
+				dfa.setPrecedenceStartState(p.parser.GetPrecedence(), s0)
+				p.atn.edgeMu.Unlock()
+			}
 		} else {
-			s0 = p.addDFAState(dfa, NewDFAState(-1, s0Closure))
-			dfa.setS0(s0)
+			if existing := dfa.getS0(); existing != nil {
+				s0 = existing
+			} else {
+				s0 = p.addDFAState(dfa, NewDFAState(-1, s0Closure))
+				dfa.setS0(s0)
+			}
 		}
 		p.atn.stateMu.Unlock()
 	}
@@ -330,17 +547,7 @@ func (p *ParserATNSimulator) execATN(dfa *DFA, s0 *DFAState, input TokenStream, 
 // already cached
 
 func (p *ParserATNSimulator) getExistingTargetState(previousD *DFAState, t int) *DFAState {
-	if t+1 < 0 {
-		return nil
-	}
-
-	p.atn.edgeMu.RLock()
-	defer p.atn.edgeMu.RUnlock()
-	edges := previousD.getEdges()
-	if edges == nil || t+1 >= len(edges) {
-		return nil
-	}
-	return previousD.getIthEdge(t + 1)
+	return previousD.getExistingEdge(t + 1)
 }
 
 // Compute a target state for an edge in the DFA, and attempt to add the
@@ -454,28 +661,29 @@ func (p *ParserATNSimulator) execATNWithFullContext(dfa *DFA, D *DFAState, s0 *A
 			if alt != ATNInvalidAltNumber {
 				return alt, nil
 			}
-			return alt, p.noViableAlt(input, outerContext, previous, startIndex)
+			return alt, p.noViableAlt(input, outerContext, p.materializeTransientSet(previous), startIndex)
 		}
-		altSubSets := PredictionModegetConflictingAltSubsets(reach)
+		reach.uniqueAlt = p.getUniqueAlt(reach)
 		if runtimeConfig.parserATNSimulatorDebug {
+			altSubSets := PredictionModegetConflictingAltSubsets(reach)
 			fmt.Println("LL altSubSets=" + fmt.Sprint(altSubSets) + ", predict=" +
 				strconv.Itoa(PredictionModegetUniqueAlt(altSubSets)) + ", resolvesToJustOneViableAlt=" +
 				fmt.Sprint(PredictionModeresolvesToJustOneViableAlt(altSubSets)))
 		}
-		reach.uniqueAlt = p.getUniqueAlt(reach)
 		// unique prediction?
 		if reach.uniqueAlt != ATNInvalidAltNumber {
 			predictedAlt = reach.uniqueAlt
 			break
 		}
 		if p.predictionMode != PredictionModeLLExactAmbigDetection {
-			predictedAlt = PredictionModeresolvesToJustOneViableAlt(altSubSets)
+			predictedAlt = p.resolveToSingleViableAlt(reach)
 			if predictedAlt != ATNInvalidAltNumber {
 				break
 			}
 		} else {
 			// In exact ambiguity mode, we never try to terminate early.
 			// Just keeps scarfing until we know what the conflict is
+			altSubSets := PredictionModegetConflictingAltSubsets(reach)
 			if PredictionModeallSubsetsConflict(altSubSets) && PredictionModeallSubsetsEqual(altSubSets) {
 				foundExactAmbig = true
 				predictedAlt = PredictionModegetSingleViableAlt(altSubSets)
@@ -495,7 +703,11 @@ func (p *ParserATNSimulator) execATNWithFullContext(dfa *DFA, D *DFAState, s0 *A
 	// without conflict, then we know that it's a full LL decision
 	// not SLL.
 	if reach.uniqueAlt != ATNInvalidAltNumber {
-		p.ReportContextSensitivity(dfa, predictedAlt, reach, startIndex, input.Index())
+		reportSet := reach
+		if p.needsClonedReportSet() {
+			reportSet = p.materializeTransientSet(reach)
+		}
+		p.ReportContextSensitivity(dfa, predictedAlt, reportSet, startIndex, input.Index())
 		return predictedAlt, nil
 	}
 	// We do not check predicates here because we have checked them
@@ -525,7 +737,11 @@ func (p *ParserATNSimulator) execATNWithFullContext(dfa *DFA, D *DFAState, s0 *A
 	// the fact that we should predict alternative 1.  We just can't say for
 	// sure that there is an ambiguity without looking further.
 
-	p.ReportAmbiguity(dfa, D, startIndex, input.Index(), foundExactAmbig, reach.Alts(), reach)
+	reportSet := reach
+	if p.needsClonedReportSet() {
+		reportSet = p.materializeTransientSet(reach)
+	}
+	p.ReportAmbiguity(dfa, D, startIndex, input.Index(), foundExactAmbig, reportSet.Alts(), reportSet)
 
 	return predictedAlt, nil
 }
@@ -535,7 +751,7 @@ func (p *ParserATNSimulator) computeReachSet(closure *ATNConfigSet, t int, fullC
 	if p.mergeCache == nil {
 		p.mergeCache = NewJPCMap2(ReachSetCollection, "Merge cache for computeReachSet()")
 	}
-	intermediate := NewATNConfigSet(fullCtx)
+	intermediate := p.allocTransientConfigSet(fullCtx, closure, nil)
 
 	// Configurations already in a rule stop state indicate reaching the end
 	// of the decision rule (local context) or end of the start rule (full
@@ -547,7 +763,8 @@ func (p *ParserATNSimulator) computeReachSet(closure *ATNConfigSet, t int, fullC
 	// ensure that the alternative Matching the longest overall sequence is
 	// chosen when multiple such configurations can Match the input.
 
-	var skippedStopStates []*ATNConfig
+	var skippedBuf [16]*ATNConfig
+	skippedStopStates := skippedBuf[:0]
 
 	// First figure out where we can reach on input t
 	for _, c := range closure.configs {
@@ -557,6 +774,9 @@ func (p *ParserATNSimulator) computeReachSet(closure *ATNConfigSet, t int, fullC
 
 		if _, ok := c.GetState().(*RuleStopState); ok {
 			if fullCtx || t == TokenEOF {
+				if closure.readOnly {
+					c = c.clone()
+				}
 				skippedStopStates = append(skippedStopStates, c)
 				if runtimeConfig.parserATNSimulatorDebug {
 					fmt.Println("added " + c.String() + " to SkippedStopStates")
@@ -568,8 +788,16 @@ func (p *ParserATNSimulator) computeReachSet(closure *ATNConfigSet, t int, fullC
 		for _, trans := range c.GetState().GetTransitions() {
 			target := p.getReachableTarget(trans, t)
 			if target != nil {
-				cfg := NewATNConfig4(c, target)
-				intermediate.Add(cfg, p.mergeCache)
+				cfg := ATNConfig{
+					state:                      target,
+					alt:                        c.alt,
+					context:                    c.context,
+					semanticContext:            c.semanticContext,
+					reachesIntoOuterContext:    c.reachesIntoOuterContext,
+					precedenceFilterSuppressed: c.precedenceFilterSuppressed,
+					cType:                      parserConfig,
+				}
+				intermediate.addConfigValue(cfg, p.mergeCache)
 				if runtimeConfig.parserATNSimulatorDebug {
 					fmt.Println("added " + cfg.String() + " to intermediate")
 				}
@@ -589,7 +817,7 @@ func (p *ParserATNSimulator) computeReachSet(closure *ATNConfigSet, t int, fullC
 	// condition is not true when one or more configurations have been
 	// withheld in SkippedStopStates, or when the current symbol is EOF.
 	//
-	if skippedStopStates == nil && t != TokenEOF {
+	if len(skippedStopStates) == 0 && t != TokenEOF {
 		if len(intermediate.configs) == 1 {
 			// Don't pursue the closure if there is just one state.
 			// It can only have one alternative just add to result
@@ -606,12 +834,12 @@ func (p *ParserATNSimulator) computeReachSet(closure *ATNConfigSet, t int, fullC
 	// operation on the intermediate set to compute its initial value.
 	//
 	if reach == nil {
-		reach = NewATNConfigSet(fullCtx)
-		closureBusy := NewClosureBusy("ParserATNSimulator.computeReachSet() make a closureBusy")
+		reach = p.allocTransientConfigSet(fullCtx, closure, intermediate)
+		p.closureBusy.reset()
 		treatEOFAsEpsilon := t == TokenEOF
 		amount := len(intermediate.configs)
 		for k := 0; k < amount; k++ {
-			p.closure(intermediate.configs[k], reach, closureBusy, false, fullCtx, treatEOFAsEpsilon)
+			p.closureValue(*intermediate.configs[k], reach, false, fullCtx, treatEOFAsEpsilon)
 		}
 	}
 	if t == TokenEOF {
@@ -642,7 +870,7 @@ func (p *ParserATNSimulator) computeReachSet(closure *ATNConfigSet, t int, fullC
 	// chooses an alternative Matching the longest overall sequence when
 	// multiple alternatives are viable.
 	//
-	if skippedStopStates != nil && ((!fullCtx) || (!PredictionModehasConfigInRuleStopState(reach))) {
+	if len(skippedStopStates) > 0 && ((!fullCtx) || (!PredictionModehasConfigInRuleStopState(reach))) {
 		for l := 0; l < len(skippedStopStates); l++ {
 			reach.Add(skippedStopStates[l], p.mergeCache)
 		}
@@ -683,6 +911,9 @@ func (p *ParserATNSimulator) removeAllConfigsNotInRuleStopState(configs *ATNConf
 	result := NewATNConfigSet(configs.fullCtx)
 	for _, config := range configs.configs {
 		if _, ok := config.GetState().(*RuleStopState); ok {
+			if configs.readOnly {
+				config = config.clone()
+			}
 			result.Add(config, p.mergeCache)
 			continue
 		}
@@ -690,7 +921,9 @@ func (p *ParserATNSimulator) removeAllConfigsNotInRuleStopState(configs *ATNConf
 			NextTokens := p.atn.NextTokens(config.GetState(), nil)
 			if NextTokens.contains(TokenEpsilon) {
 				endOfRuleState := p.atn.ruleToStopState[config.GetState().GetRuleIndex()]
-				result.Add(NewATNConfig4(config, endOfRuleState), p.mergeCache)
+				cfg := *config
+				cfg.state = endOfRuleState
+				result.addConfigValue(cfg, p.mergeCache)
 			}
 		}
 	}
@@ -700,7 +933,7 @@ func (p *ParserATNSimulator) removeAllConfigsNotInRuleStopState(configs *ATNConf
 //goland:noinspection GoBoolExpressions
 func (p *ParserATNSimulator) computeStartState(a ATNState, ctx RuleContext, fullCtx bool) *ATNConfigSet {
 	// always at least the implicit call to start rule
-	initialContext := predictionContextFromRuleContext(p.atn, ctx)
+	initialContext := p.cachedRuleContextPC(ctx)
 	configs := NewATNConfigSet(fullCtx)
 	if runtimeConfig.parserATNSimulatorDebug || runtimeConfig.parserATNSimulatorTraceATNSim {
 		fmt.Println("computeStartState from ATN state " + a.String() +
@@ -709,9 +942,15 @@ func (p *ParserATNSimulator) computeStartState(a ATNState, ctx RuleContext, full
 
 	for i := 0; i < len(a.GetTransitions()); i++ {
 		target := a.GetTransitions()[i].getTarget()
-		c := NewATNConfig6(target, i+1, initialContext)
-		closureBusy := NewClosureBusy("ParserATNSimulator.computeStartState() make a closureBusy")
-		p.closure(c, configs, closureBusy, true, fullCtx, false)
+		c := ATNConfig{
+			state:           target,
+			alt:             i + 1,
+			context:         initialContext,
+			semanticContext: SemanticContextNone,
+			cType:           parserConfig,
+		}
+		p.closureBusy.reset()
+		p.closureValue(c, configs, true, fullCtx, false)
 	}
 	return configs
 }
@@ -778,6 +1017,9 @@ func (p *ParserATNSimulator) applyPrecedenceFilter(configs *ATNConfigSet) *ATNCo
 		if updatedContext != config.GetSemanticContext() {
 			configSet.Add(NewATNConfig2(config, updatedContext), p.mergeCache)
 		} else {
+			if configs.readOnly {
+				config = config.clone()
+			}
 			configSet.Add(config, p.mergeCache)
 		}
 	}
@@ -796,6 +1038,9 @@ func (p *ParserATNSimulator) applyPrecedenceFilter(configs *ATNConfigSet) *ATNCo
 				// eliminated
 				continue
 			}
+		}
+		if configs.readOnly {
+			config = config.clone()
 		}
 		configSet.Add(config, p.mergeCache)
 	}
@@ -995,10 +1240,237 @@ func (p *ParserATNSimulator) evalSemanticContext(predPredictions []*PredPredicti
 	return predictions
 }
 
+func (p *ParserATNSimulator) resolveToSingleViableAlt(configs *ATNConfigSet) int {
+	n := len(configs.configs)
+	if n == 0 {
+		return ATNInvalidAltNumber
+	}
+	if n <= 16 {
+		var buf [16]struct {
+			stateNum int
+			ctx      *PredictionContext
+			minAlt   int
+		}
+		groups := 0
+		for _, c := range configs.configs {
+			sn := c.state.GetStateNumber()
+			ctx := c.context
+			alt := c.alt
+			matched := false
+			for i := 0; i < groups; i++ {
+				g := &buf[i]
+				if g.stateNum == sn && (g.ctx == ctx || g.ctx.Equals(ctx)) {
+					if alt < g.minAlt {
+						g.minAlt = alt
+					}
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				buf[groups].stateNum = sn
+				buf[groups].ctx = ctx
+				buf[groups].minAlt = alt
+				groups++
+			}
+		}
+		result := buf[0].minAlt
+		for i := 1; i < groups; i++ {
+			if buf[i].minAlt != result {
+				return ATNInvalidAltNumber
+			}
+		}
+		return result
+	}
+
+	tbl := &p.altSubsetScratch
+	needCap := nextPowerOfTwo(n * 2)
+	if len(tbl.slots) < needCap {
+		tbl.slots = make([]altSubsetEntry, needCap)
+		tbl.gen = 1
+	} else {
+		tbl.gen++
+		if tbl.gen == 0 {
+			clear(tbl.slots)
+			tbl.gen = 1
+		}
+	}
+	tbl.indices = tbl.indices[:0]
+	mask := uint32(len(tbl.slots) - 1)
+	gen := tbl.gen
+
+	for _, c := range configs.configs {
+		sn := c.state.GetStateNumber()
+		ctx := c.context
+		alt := c.alt
+		var ch int
+		if ctx != nil {
+			ch = ctx.cachedHash
+		}
+		h := uint32(7)
+		h = 31*h + uint32(sn)
+		h = 31*h + uint32(ch)
+		h ^= h >> 16
+		h *= 0x85ebca6b
+		h ^= h >> 13
+		idx := h & mask
+		for {
+			e := &tbl.slots[idx]
+			if e.gen != gen {
+				e.stateNum = sn
+				e.ctx = ctx
+				e.minAlt = alt
+				e.gen = gen
+				tbl.indices = append(tbl.indices, int(idx))
+				break
+			}
+			if e.stateNum == sn && (e.ctx == ctx || e.ctx.Equals(ctx)) {
+				if alt < e.minAlt {
+					e.minAlt = alt
+				}
+				break
+			}
+			idx = (idx + 1) & mask
+		}
+	}
+
+	result := ATNInvalidAltNumber
+	for _, slotIdx := range tbl.indices {
+		minAlt := tbl.slots[slotIdx].minAlt
+		tbl.slots[slotIdx].ctx = nil
+		if result == ATNInvalidAltNumber {
+			result = minAlt
+		} else if minAlt != result {
+			for _, rem := range tbl.indices {
+				tbl.slots[rem].ctx = nil
+			}
+			return ATNInvalidAltNumber
+		}
+	}
+	return result
+}
+
+func nextPowerOfTwo(v int) int {
+	if v <= 16 {
+		return 16
+	}
+	v--
+	v |= v >> 1
+	v |= v >> 2
+	v |= v >> 4
+	v |= v >> 8
+	v |= v >> 16
+	return v + 1
+}
+
 func (p *ParserATNSimulator) closure(config *ATNConfig, configs *ATNConfigSet, closureBusy *ClosureBusy, collectPredicates, fullCtx, treatEOFAsEpsilon bool) {
 	initialDepth := 0
 	p.closureCheckingStopState(config, configs, closureBusy, collectPredicates,
 		fullCtx, initialDepth, treatEOFAsEpsilon)
+}
+
+func (p *ParserATNSimulator) closureValue(config ATNConfig, configs *ATNConfigSet, collectPredicates, fullCtx, treatEOFAsEpsilon bool) {
+	p.closureCheckingStopStateValue(config, configs, collectPredicates, fullCtx, 0, treatEOFAsEpsilon)
+}
+
+func (p *ParserATNSimulator) closureCheckingStopStateValue(config ATNConfig, configs *ATNConfigSet, collectPredicates, fullCtx bool, depth int, treatEOFAsEpsilon bool) {
+	if runtimeConfig.parserATNSimulatorTraceATNSim {
+		fmt.Println("closure(" + config.String() + ")")
+	}
+
+	if _, ok := config.state.(*RuleStopState); ok {
+		if !config.context.isEmpty() {
+			for i := 0; i < config.context.length(); i++ {
+				if config.context.getReturnState(i) == BasePredictionContextEmptyReturnState {
+					if fullCtx {
+						nb := config
+						nb.context = BasePredictionContextEMPTY
+						configs.addConfigValue(nb, p.mergeCache)
+						continue
+					}
+					if runtimeConfig.parserATNSimulatorDebug {
+						fmt.Println("FALLING off rule " + p.getRuleName(config.state.GetRuleIndex()))
+					}
+					p.closureWorkValue(config, configs, collectPredicates, fullCtx, depth, treatEOFAsEpsilon)
+					continue
+				}
+				returnState := p.atn.states[config.context.getReturnState(i)]
+				newContext := config.context.GetParent(i) // "pop" return state
+				c := ATNConfig{
+					state:                   returnState,
+					alt:                     config.alt,
+					context:                 newContext,
+					semanticContext:         config.semanticContext,
+					reachesIntoOuterContext: config.reachesIntoOuterContext,
+					cType:                   parserConfig,
+				}
+				p.closureCheckingStopStateValue(c, configs, collectPredicates, fullCtx, depth-1, treatEOFAsEpsilon)
+			}
+			return
+		} else if fullCtx {
+			configs.addConfigValue(config, p.mergeCache)
+			return
+		} else {
+			if runtimeConfig.parserATNSimulatorDebug {
+				fmt.Println("FALLING off rule " + p.getRuleName(config.state.GetRuleIndex()))
+			}
+		}
+	}
+	p.closureWorkValue(config, configs, collectPredicates, fullCtx, depth, treatEOFAsEpsilon)
+}
+
+func (p *ParserATNSimulator) closureWorkValue(config ATNConfig, configs *ATNConfigSet, collectPredicates, fullCtx bool, depth int, treatEOFAsEpsilon bool) {
+	state := config.state
+	if !state.GetEpsilonOnlyTransitions() {
+		configs.addConfigValue(config, p.mergeCache)
+	}
+	transitions := state.GetTransitions()
+	for i := 0; i < len(transitions); i++ {
+		if i == 0 && p.canDropLoopEntryEdgeInLeftRecursiveRuleValue(state, config.context) {
+			continue
+		}
+
+		t := transitions[i]
+		_, isAction := t.(*ActionTransition)
+		continueCollecting := collectPredicates && !isAction
+		c, ok := p.getEpsilonTargetValue(config, t, continueCollecting, depth == 0, fullCtx, treatEOFAsEpsilon)
+		if !ok {
+			continue
+		}
+		newDepth := depth
+
+		if _, isStop := config.state.(*RuleStopState); isStop {
+			if p.dfa != nil && p.dfa.getPrecedenceDfa() {
+				if t.(*EpsilonTransition).outermostPrecedenceReturn == p.dfa.atnStartState.GetRuleIndex() {
+					c.precedenceFilterSuppressed = true
+				}
+			}
+
+			c.reachesIntoOuterContext++
+
+			if p.closureBusy.put(c.state, c.alt, c.semanticContext) {
+				continue
+			}
+
+			configs.dipsIntoOuterContext = true
+			newDepth--
+			if runtimeConfig.parserATNSimulatorDebug {
+				fmt.Println("dips into outer ctx: " + c.String())
+			}
+		} else {
+			if !t.getIsEpsilon() {
+				if p.closureBusy.put(c.state, c.alt, c.semanticContext) {
+					continue
+				}
+			}
+			if _, isRule := t.(*RuleTransition); isRule {
+				if newDepth >= 0 {
+					newDepth++
+				}
+			}
+		}
+		p.closureCheckingStopStateValue(c, configs, continueCollecting, fullCtx, newDepth, treatEOFAsEpsilon)
+	}
 }
 
 func (p *ParserATNSimulator) closureCheckingStopState(config *ATNConfig, configs *ATNConfigSet, closureBusy *ClosureBusy, collectPredicates, fullCtx bool, depth int, treatEOFAsEpsilon bool) {
@@ -1182,16 +1654,15 @@ func (p *ParserATNSimulator) closureWork(config *ATNConfig, configs *ATNConfigSe
 
 //goland:noinspection GoBoolExpressions
 func (p *ParserATNSimulator) canDropLoopEntryEdgeInLeftRecursiveRule(config *ATNConfig) bool {
+	return p.canDropLoopEntryEdgeInLeftRecursiveRuleValue(config.GetState(), config.GetContext())
+}
+
+//goland:noinspection GoBoolExpressions
+func (p *ParserATNSimulator) canDropLoopEntryEdgeInLeftRecursiveRuleValue(_p ATNState, ctx *PredictionContext) bool {
 	if !runtimeConfig.lRLoopEntryBranchOpt {
 		return false
 	}
 
-	_p := config.GetState()
-
-	// First check to see if we are in StarLoopEntryState generated during
-	// left-recursion elimination. For efficiency, also check if
-	// the context has an empty stack case. If so, it would mean
-	// global FOLLOW so we can't perform optimization
 	if _p.GetStateType() != ATNStateStarLoopEntry {
 		return false
 	}
@@ -1200,16 +1671,14 @@ func (p *ParserATNSimulator) canDropLoopEntryEdgeInLeftRecursiveRule(config *ATN
 		return false
 	}
 	if !startLoop.precedenceRuleDecision ||
-		config.GetContext().isEmpty() ||
-		config.GetContext().hasEmptyPath() {
+		ctx.isEmpty() ||
+		ctx.hasEmptyPath() {
 		return false
 	}
 
-	// Require all return states to return back to the same rule
-	// that p is in.
-	numCtxs := config.GetContext().length()
+	numCtxs := ctx.length()
 	for i := 0; i < numCtxs; i++ {
-		returnState := p.atn.states[config.GetContext().getReturnState(i)]
+		returnState := p.atn.states[ctx.getReturnState(i)]
 		if returnState.GetRuleIndex() != _p.GetRuleIndex() {
 			return false
 		}
@@ -1219,39 +1688,27 @@ func (p *ParserATNSimulator) canDropLoopEntryEdgeInLeftRecursiveRule(config *ATN
 	blockEndStateNum := decisionStartState.getEndState().stateNumber
 	blockEndState := p.atn.states[blockEndStateNum].(*BlockEndState)
 
-	// Verify that the top of each stack context leads to loop entry/exit
-	// state through epsilon edges and w/o leaving rule.
-
-	for i := 0; i < numCtxs; i++ { // for each stack context
-		returnStateNumber := config.GetContext().getReturnState(i)
+	for i := 0; i < numCtxs; i++ {
+		returnStateNumber := ctx.getReturnState(i)
 		returnState := p.atn.states[returnStateNumber]
 
-		// all states must have single outgoing epsilon edge
 		if len(returnState.GetTransitions()) != 1 || !returnState.GetTransitions()[0].getIsEpsilon() {
 			return false
 		}
 
-		// Look for prefix op case like 'not expr', (' type ')' expr
 		returnStateTarget := returnState.GetTransitions()[0].getTarget()
 		if returnState.GetStateType() == ATNStateBlockEnd && returnStateTarget == _p {
 			continue
 		}
 
-		// Look for 'expr op expr' or case where expr's return state is block end
-		// of (...)* internal block; the block end points to loop back
-		// which points to p but we don't need to check that
 		if returnState == blockEndState {
 			continue
 		}
 
-		// Look for ternary expr ? expr : expr. The return state points at block end,
-		// which points at loop entry state
 		if returnStateTarget == blockEndState {
 			continue
 		}
 
-		// Look for complex prefix 'between expr and expr' case where 2nd expr's
-		// return state points at block end state of (...)* internal block
 		if returnStateTarget.GetStateType() == ATNStateBlockEnd &&
 			len(returnStateTarget.GetTransitions()) == 1 &&
 			returnStateTarget.GetTransitions()[0].getIsEpsilon() &&
@@ -1259,7 +1716,6 @@ func (p *ParserATNSimulator) canDropLoopEntryEdgeInLeftRecursiveRule(config *ATN
 			continue
 		}
 
-		// anything else ain't conforming
 		return false
 	}
 
@@ -1277,6 +1733,93 @@ func (p *ParserATNSimulator) getRuleName(index int) string {
 	sb.WriteString(strconv.FormatInt(int64(index), 10))
 	sb.WriteByte('>')
 	return sb.String()
+}
+
+func (p *ParserATNSimulator) getEpsilonTargetValue(config ATNConfig, t Transition, collectPredicates, inContext, fullCtx, treatEOFAsEpsilon bool) (ATNConfig, bool) {
+	switch t.getSerializationType() {
+	case TransitionRULE:
+		rt := t.(*RuleTransition)
+		if runtimeConfig.parserATNSimulatorDebug {
+			fmt.Println("CALL rule " + p.getRuleName(rt.getTarget().GetRuleIndex()) + ", ctx=" + config.context.String())
+		}
+		config.context = p.rulePushCache.getOrCreate(config.context, rt.followState.GetStateNumber())
+		config.state = rt.getTarget()
+		return config, true
+	case TransitionPRECEDENCE:
+		pt := t.(*PrecedencePredicateTransition)
+		if runtimeConfig.parserATNSimulatorDebug {
+			fmt.Println("PRED (collectPredicates=" + fmt.Sprint(collectPredicates) + ") " +
+				strconv.Itoa(pt.precedence) + ">=_p, ctx dependent=true")
+			if p.parser != nil {
+				fmt.Println("context surrounding pred is " + fmt.Sprint(p.parser.GetRuleInvocationStack(nil)))
+			}
+		}
+		if collectPredicates && inContext {
+			if fullCtx {
+				currentPosition := p.input.Index()
+				if currentPosition != p.startIndex {
+					p.input.Seek(p.startIndex)
+				}
+				predSucceeds := p.parser.Precpred(p.outerContext, pt.precedence)
+				if currentPosition != p.startIndex {
+					p.input.Seek(currentPosition)
+				}
+				if !predSucceeds {
+					return ATNConfig{}, false
+				}
+			} else {
+				config.semanticContext = SemanticContextandContext(config.semanticContext, pt.getPredicate())
+			}
+		}
+		config.state = pt.getTarget()
+		return config, true
+	case TransitionPREDICATE:
+		pt := t.(*PredicateTransition)
+		if runtimeConfig.parserATNSimulatorDebug {
+			fmt.Println("PRED (collectPredicates=" + fmt.Sprint(collectPredicates) + ") " + strconv.Itoa(pt.ruleIndex) +
+				":" + strconv.Itoa(pt.predIndex) + ", ctx dependent=" + fmt.Sprint(pt.isCtxDependent))
+			if p.parser != nil {
+				fmt.Println("context surrounding pred is " + fmt.Sprint(p.parser.GetRuleInvocationStack(nil)))
+			}
+		}
+		if collectPredicates && (!pt.isCtxDependent || inContext) {
+			if fullCtx {
+				currentPosition := p.input.Index()
+				if currentPosition != p.startIndex {
+					p.input.Seek(p.startIndex)
+				}
+				predSucceeds := pt.getPredicate().evaluate(p.parser, p.outerContext)
+				if currentPosition != p.startIndex {
+					p.input.Seek(currentPosition)
+				}
+				if !predSucceeds {
+					return ATNConfig{}, false
+				}
+			} else {
+				config.semanticContext = SemanticContextandContext(config.semanticContext, pt.getPredicate())
+			}
+		}
+		config.state = pt.getTarget()
+		return config, true
+	case TransitionACTION:
+		if runtimeConfig.parserATNSimulatorDebug {
+			act := t.(*ActionTransition)
+			fmt.Println("ACTION edge " + strconv.Itoa(act.ruleIndex) + ":" + strconv.Itoa(act.actionIndex))
+		}
+		config.state = t.getTarget()
+		return config, true
+	case TransitionEPSILON:
+		config.state = t.getTarget()
+		return config, true
+	case TransitionATOM, TransitionRANGE, TransitionSET:
+		if treatEOFAsEpsilon && t.Matches(TokenEOF, 0, 1) {
+			config.state = t.getTarget()
+			return config, true
+		}
+		return ATNConfig{}, false
+	default:
+		return ATNConfig{}, false
+	}
 }
 
 func (p *ParserATNSimulator) getEpsilonTarget(config *ATNConfig, t Transition, collectPredicates, inContext, fullCtx, treatEOFAsEpsilon bool) *ATNConfig {
@@ -1333,9 +1876,13 @@ func (p *ParserATNSimulator) precedenceTransition(config *ATNConfig,
 			// the runtimeConfig sets. It also obviates the need to test predicates
 			// later during conflict resolution.
 			currentPosition := p.input.Index()
-			p.input.Seek(p.startIndex)
-			predSucceeds := pt.getPredicate().evaluate(p.parser, p.outerContext)
-			p.input.Seek(currentPosition)
+			if currentPosition != p.startIndex {
+				p.input.Seek(p.startIndex)
+			}
+			predSucceeds := p.parser.Precpred(p.outerContext, pt.precedence)
+			if currentPosition != p.startIndex {
+				p.input.Seek(currentPosition)
+			}
 			if predSucceeds {
 				c = NewATNConfig4(config, pt.getTarget()) // no pred context
 			}
@@ -1370,9 +1917,13 @@ func (p *ParserATNSimulator) predTransition(config *ATNConfig, pt *PredicateTran
 			// the config sets. It also obviates the need to test predicates
 			// later during conflict resolution.
 			currentPosition := p.input.Index()
-			p.input.Seek(p.startIndex)
+			if currentPosition != p.startIndex {
+				p.input.Seek(p.startIndex)
+			}
 			predSucceeds := pt.getPredicate().evaluate(p.parser, p.outerContext)
-			p.input.Seek(currentPosition)
+			if currentPosition != p.startIndex {
+				p.input.Seek(currentPosition)
+			}
 			if predSucceeds {
 				c = NewATNConfig4(config, pt.getTarget()) // no pred context
 			}
@@ -1395,13 +1946,12 @@ func (p *ParserATNSimulator) ruleTransition(config *ATNConfig, t *RuleTransition
 		fmt.Println("CALL rule " + p.getRuleName(t.getTarget().GetRuleIndex()) + ", ctx=" + config.GetContext().String())
 	}
 	returnState := t.followState
-	newContext := SingletonBasePredictionContextCreate(config.GetContext(), returnState.GetStateNumber())
+	newContext := p.rulePushCache.getOrCreate(config.GetContext(), returnState.GetStateNumber())
 	return NewATNConfig1(config, t.getTarget(), newContext)
 }
 
 func (p *ParserATNSimulator) getConflictingAlts(configs *ATNConfigSet) *BitSet {
-	altsets := PredictionModegetConflictingAltSubsets(configs)
-	return PredictionModeGetAlts(altsets)
+	return configs.Alts()
 }
 
 // getConflictingAltsOrUniqueAlt Sam pointed out a problem with the previous definition, v3, of
@@ -1567,8 +2117,8 @@ func (p *ParserATNSimulator) addDFAEdge(dfa *DFA, from *DFAState, t int, to *DFA
 		return to
 	}
 	p.atn.edgeMu.Lock()
-	if from.getEdges() == nil {
-		from.setEdges(make([]*DFAState, p.atn.maxTokenType+1+1))
+	if !from.hasEdges() {
+		from.initEdges(p.atn.maxTokenType + 1 + 1)
 	}
 	from.setIthEdge(t+1, to) // connect
 	p.atn.edgeMu.Unlock()
@@ -1612,8 +2162,7 @@ func (p *ParserATNSimulator) addDFAState(dfa *DFA, d *DFAState) *DFAState {
 	d.stateNumber = dfa.Len()
 	if !d.configs.readOnly {
 		d.configs.OptimizeConfigs(&p.BaseATNSimulator)
-		d.configs.readOnly = true
-		d.configs.configLookup = nil
+		d.configs.finalizeReadOnly()
 	}
 	dfa.Put(d)
 

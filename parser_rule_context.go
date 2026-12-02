@@ -5,7 +5,9 @@
 package antlr
 
 import (
+	"slices"
 	"strconv"
+	"strings"
 )
 
 type ParserRuleContext interface {
@@ -78,6 +80,14 @@ func (prc *BaseParserRuleContext) SetException(e RecognitionException) {
 	prc.exception = e
 }
 
+func (prc *BaseParserRuleContext) ClearException() {
+	prc.exception = nil
+}
+
+func (prc *BaseParserRuleContext) DetachParent() {
+	prc.parentCtx = nil
+}
+
 func (prc *BaseParserRuleContext) GetChildren() []Tree {
 	return prc.children
 }
@@ -94,16 +104,20 @@ func (prc *BaseParserRuleContext) CopyFrom(ctx *BaseParserRuleContext) {
 
 //go:noinline
 func (prc *BaseParserRuleContext) GetText() string {
-	if prc.GetChildCount() == 0 {
+	switch len(prc.children) {
+	case 0:
 		return ""
+	case 1:
+		return prc.children[0].(ParseTree).GetText()
+	case 2:
+		return prc.children[0].(ParseTree).GetText() + prc.children[1].(ParseTree).GetText()
 	}
 
-	var s string
+	var text strings.Builder
 	for _, child := range prc.children {
-		s += child.(ParseTree).GetText()
+		text.WriteString(child.(ParseTree).GetText())
 	}
-
-	return s
+	return text.String()
 }
 
 // EnterRule is called when any rule is entered.
@@ -114,27 +128,20 @@ func (prc *BaseParserRuleContext) EnterRule(_ ParseTreeListener) {
 func (prc *BaseParserRuleContext) ExitRule(_ ParseTreeListener) {
 }
 
-// * Does not set parent link other add methods do that
-func (prc *BaseParserRuleContext) addTerminalNodeChild(child TerminalNode) TerminalNode {
-	if prc.children == nil {
-		prc.children = make([]Tree, 0)
-	}
+func (prc *BaseParserRuleContext) appendChild(child Tree) {
 	if child == nil {
 		panic("Child may not be null")
 	}
+	// Keep unary rules small. Reserve space for siblings once a second child arrives.
+	if len(prc.children) == 1 && cap(prc.children) == 1 {
+		prc.children = slices.Grow(prc.children, 3)
+	}
 	prc.children = append(prc.children, child)
-	return child
 }
 
 //go:noinline
 func (prc *BaseParserRuleContext) AddChild(child RuleContext) RuleContext {
-	if prc.children == nil {
-		prc.children = make([]Tree, 0)
-	}
-	if child == nil {
-		panic("Child may not be null")
-	}
-	prc.children = append(prc.children, child)
+	prc.appendChild(child)
 	return child
 }
 
@@ -151,7 +158,7 @@ func (prc *BaseParserRuleContext) RemoveLastChild() {
 func (prc *BaseParserRuleContext) AddTokenNode(token Token) *TerminalNodeImpl {
 
 	node := NewTerminalNodeImpl(token)
-	prc.addTerminalNodeChild(node)
+	prc.appendChild(node)
 	node.parentCtx = prc
 	return node
 
@@ -160,7 +167,7 @@ func (prc *BaseParserRuleContext) AddTokenNode(token Token) *TerminalNodeImpl {
 //go:noinline
 func (prc *BaseParserRuleContext) AddErrorNode(badToken Token) *ErrorNodeImpl {
 	node := NewErrorNodeImpl(badToken)
-	prc.addTerminalNodeChild(node)
+	prc.appendChild(node)
 	node.parentCtx = prc
 	return node
 }

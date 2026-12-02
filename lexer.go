@@ -134,7 +134,7 @@ func (b *BaseLexer) Reset() {
 
 	b.hitEOF = false
 	b.mode = LexerDefaultMode
-	b.modeStack = make([]int, 0)
+	b.modeStack = b.modeStack[:0]
 
 	b.Interpreter.reset()
 }
@@ -155,8 +155,16 @@ func (b *BaseLexer) SetChannel(v int) {
 	b.channel = v
 }
 
+func (b *BaseLexer) GetChannel() int {
+	return b.channel
+}
+
 func (b *BaseLexer) GetTokenFactory() TokenFactory {
 	return b.factory
+}
+
+func (b *BaseLexer) SetTokenFactory(f TokenFactory) {
+	b.factory = f
 }
 
 func (b *BaseLexer) setTokenFactory(f TokenFactory) {
@@ -183,14 +191,11 @@ func (b *BaseLexer) NextToken() Token {
 		panic("NextToken requires a non-nil input stream.")
 	}
 
-	tokenStartMarker := b.input.Mark()
-
-	// previously in finally block
-	defer func() {
-		// make sure we release marker after Match or
-		// unbuffered char stream will keep buffering
-		b.input.Release(tokenStartMarker)
-	}()
+	if lexerInputNeedsMark(b.input) {
+		input := b.input
+		marker := input.Mark()
+		defer input.Release(marker)
+	}
 
 	for {
 		if b.hitEOF {
@@ -284,7 +289,6 @@ func (b *BaseLexer) inputStream() CharStream {
 // SetInputStream resets the lexer input stream and associated lexer state.
 func (b *BaseLexer) SetInputStream(input CharStream) {
 	b.input = nil
-	b.tokenFactorySourcePair = &TokenSourceCharStreamPair{b, b.input}
 	b.Reset()
 	b.input = input
 	b.tokenFactorySourcePair = &TokenSourceCharStreamPair{b, b.input}

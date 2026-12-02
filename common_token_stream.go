@@ -6,6 +6,8 @@ package antlr
 
 import (
 	"strconv"
+	"strings"
+	"sync/atomic"
 )
 
 // CommonTokenStream is an implementation of TokenStream that loads tokens from
@@ -27,6 +29,9 @@ type CommonTokenStream struct {
 	// fetch: The check to prevent adding multiple EOF symbols into tokens is
 	// trivial with bt field.
 	fetchedEOF bool
+
+	// Concurrent readers may retain the backing array returned by GetAllTokens.
+	tokensExposed atomic.Bool
 
 	// index into [tokens] of the current token (next token to consume).
 	// tokens[p] should be LT(1). It is set to -1 when the stream is first
@@ -56,7 +61,17 @@ func NewCommonTokenStream(lexer Lexer, channel int) *CommonTokenStream {
 }
 
 // GetAllTokens returns all tokens currently pulled from the token source.
+// The slice remains valid across Reset and SetTokenSource. The token factory
+// determines the lifetime of the tokens themselves.
 func (c *CommonTokenStream) GetAllTokens() []Token {
+	c.tokensExposed.Store(true)
+	return c.tokens
+}
+
+// BorrowTokens returns the currently buffered tokens without fetching more.
+// The caller must finish using the slice before Reset or SetTokenSource so the
+// stream can reuse its backing array.
+func (c *CommonTokenStream) BorrowTokens() []Token {
 	return c.tokens
 }
 
@@ -68,8 +83,27 @@ func (c *CommonTokenStream) Release(_ int) {}
 
 func (c *CommonTokenStream) Reset() {
 	c.fetchedEOF = false
-	c.tokens = make([]Token, 0)
+	c.resetTokens()
 	c.Seek(0)
+}
+
+const maxRetainedTokensCap = 16384
+
+func (c *CommonTokenStream) resetTokens() {
+	if c.tokensExposed.Swap(false) {
+		if len(c.tokens) > maxRetainedTokensCap {
+			c.tokens = nil
+			return
+		}
+		c.tokens = make([]Token, 0, len(c.tokens))
+		return
+	}
+	if cap(c.tokens) > maxRetainedTokensCap {
+		c.tokens = nil
+		return
+	}
+	clear(c.tokens)
+	c.tokens = c.tokens[:0]
 }
 
 func (c *CommonTokenStream) Seek(index int) {
@@ -84,41 +118,20 @@ func (c *CommonTokenStream) Get(index int) Token {
 }
 
 func (c *CommonTokenStream) Consume() {
-	SkipEOFCheck := false
-
-	if c.index >= 0 {
-		if c.fetchedEOF {
-			// The last token in tokens is EOF. Skip the check if p indexes any fetched.
-			// token except the last.
-			SkipEOFCheck = c.index < len(c.tokens)-1
-		} else {
-			// No EOF token in tokens. Skip the check if p indexes a fetched token.
-			SkipEOFCheck = c.index < len(c.tokens)
-		}
-	} else {
-		// Not yet initialized
-		SkipEOFCheck = false
-	}
-
-	if !SkipEOFCheck && c.LA(1) == TokenEOF {
+	c.lazyInit()
+	if c.fetchedEOF && c.index == len(c.tokens)-1 {
 		panic("cannot consume EOF")
 	}
-
-	if c.Sync(c.index + 1) {
-		c.index = c.adjustSeekIndex(c.index + 1)
-	}
+	c.index = c.adjustSeekIndex(c.index + 1)
 }
 
 // Sync makes sure index i in tokens has a token and returns true if a token is
 // located at index i and otherwise false.
 func (c *CommonTokenStream) Sync(i int) bool {
-	n := i - len(c.tokens) + 1 // How many more elements do we need?
-
-	if n > 0 {
-		fetched := c.fetch(n)
-		return fetched >= n
+	if i >= len(c.tokens) {
+		c.fetch(i - len(c.tokens) + 1)
+		return i < len(c.tokens)
 	}
-
 	return true
 }
 
@@ -185,7 +198,6 @@ func (c *CommonTokenStream) lazyInit() {
 }
 
 func (c *CommonTokenStream) setup() {
-	c.Sync(0)
 	c.index = c.adjustSeekIndex(0)
 }
 
@@ -196,7 +208,7 @@ func (c *CommonTokenStream) GetTokenSource() TokenSource {
 // SetTokenSource resets the c token stream by setting its token source.
 func (c *CommonTokenStream) SetTokenSource(tokenSource TokenSource) {
 	c.tokenSource = tokenSource
-	c.tokens = make([]Token, 0)
+	c.resetTokens()
 	c.index = -1
 	c.fetchedEOF = false
 }
@@ -204,26 +216,18 @@ func (c *CommonTokenStream) SetTokenSource(tokenSource TokenSource) {
 // NextTokenOnChannel returns the index of the next token on channel given a
 // starting index. Returns i if tokens[i] is on channel. Returns -1 if there are
 // no tokens on channel between 'i' and [TokenEOF].
-func (c *CommonTokenStream) NextTokenOnChannel(i, _ int) int {
-	c.Sync(i)
-
-	if i >= len(c.tokens) {
-		return -1
-	}
-
-	token := c.tokens[i]
-
-	for token.GetChannel() != c.channel {
-		if token.GetTokenType() == TokenEOF {
-			return -1
+func (c *CommonTokenStream) NextTokenOnChannel(i, channel int) int {
+	for i < len(c.tokens) || c.Sync(i) {
+		token := c.tokens[i]
+		if token.GetChannel() == channel {
+			return i
 		}
-
+		if token.GetTokenType() == TokenEOF {
+			break
+		}
 		i++
-		c.Sync(i)
-		token = c.tokens[i]
 	}
-
-	return i
+	return -1
 }
 
 // previousTokenOnChannel returns the index of the previous token on channel
@@ -351,8 +355,11 @@ func (c *CommonTokenStream) GetTextFromInterval(interval Interval) string {
 		stop = len(c.tokens) - 1
 	}
 
-	s := ""
+	if start == stop && c.tokens[start].GetTokenType() != TokenEOF {
+		return c.tokens[start].GetText()
+	}
 
+	var text strings.Builder
 	for i := start; i < stop+1; i++ {
 		t := c.tokens[i]
 
@@ -360,10 +367,10 @@ func (c *CommonTokenStream) GetTextFromInterval(interval Interval) string {
 			break
 		}
 
-		s += t.GetText()
+		text.WriteString(t.GetText())
 	}
 
-	return s
+	return text.String()
 }
 
 // Fill gets all tokens from the lexer until EOF.
@@ -376,7 +383,11 @@ func (c *CommonTokenStream) Fill() {
 }
 
 func (c *CommonTokenStream) adjustSeekIndex(i int) int {
-	return c.NextTokenOnChannel(i, c.channel)
+	if next := c.NextTokenOnChannel(i, c.channel); next >= 0 {
+		return next
+	}
+	// EOF terminates the stream even when the selected channel contains no more tokens.
+	return len(c.tokens) - 1
 }
 
 func (c *CommonTokenStream) LB(k int) Token {
@@ -403,7 +414,9 @@ func (c *CommonTokenStream) LB(k int) Token {
 
 func (c *CommonTokenStream) LT(k int) Token {
 	c.lazyInit()
-
+	if k == 1 {
+		return c.tokens[c.index]
+	}
 	if k == 0 {
 		return nil
 	}
@@ -413,16 +426,11 @@ func (c *CommonTokenStream) LT(k int) Token {
 	}
 
 	i := c.index
-	n := 1 // We know tokens[n] is valid
-
-	// Find k good tokens
-	for n < k {
-		// Skip off-channel tokens, but make sure to not look past EOF
-		if c.Sync(i + 1) {
-			i = c.NextTokenOnChannel(i+1, c.channel)
+	for n := 1; n < k; n++ {
+		i = c.NextTokenOnChannel(i+1, c.channel)
+		if i < 0 {
+			return c.tokens[len(c.tokens)-1]
 		}
-
-		n++
 	}
 
 	return c.tokens[i]
@@ -437,12 +445,11 @@ func (c *CommonTokenStream) getNumberOfOnChannelTokens() int {
 	for i := 0; i < len(c.tokens); i++ {
 		t := c.tokens[i]
 
+		if t.GetTokenType() == TokenEOF {
+			return n + 1
+		}
 		if t.GetChannel() == c.channel {
 			n++
-		}
-
-		if t.GetTokenType() == TokenEOF {
-			break
 		}
 	}
 

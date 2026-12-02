@@ -7,13 +7,25 @@ package antlr
 import (
 	"bufio"
 	"io"
+	"math"
+	"unicode/utf8"
+)
+
+const (
+	utf8CheckpointShift = 6
+	utf8CheckpointStep  = 1 << utf8CheckpointShift // 64 runes per byte-offset checkpoint
 )
 
 type InputStream struct {
-	name  string
-	index int
-	data  []rune
-	size  int
+	name        string
+	index       int
+	data        []rune
+	str         string
+	ascii       bool
+	checkpoints []uint32
+	cachedRune  int
+	cachedByte  int
+	size        int
 }
 
 // NewIoStream creates a new input stream from the given io.Reader reader.
@@ -44,20 +56,96 @@ func NewIoStream(reader io.Reader) *InputStream {
 	return is
 }
 
-// NewInputStream creates a new input stream from the given string
+// NewInputStream creates a new input stream from the given string.
+// Pure ASCII strings avoid []rune decoding altogether, and valid UTF-8 strings
+// use a compact byte-offset checkpoint index (64 runes/entry) instead of []rune.
 func NewInputStream(data string) *InputStream {
-
-	is := &InputStream{
-		name:  "<empty>",
-		index: 0,
-		data:  []rune(data), // This is actually the most efficient way
+	if isASCIIString(data) {
+		return &InputStream{
+			name:  "<empty>",
+			str:   data,
+			ascii: true,
+			size:  len(data),
+		}
 	}
-	is.size = len(is.data) // number of runes, but we could also use len(data), which is efficient too
-	return is
+
+	if uint64(len(data)) <= math.MaxUint32 {
+		checkpoints := make([]uint32, 0, (len(data)>>utf8CheckpointShift)+1)
+		runeCount := 0
+		invalidUTF8 := false
+		for i := 0; i < len(data); {
+			if (runeCount & (utf8CheckpointStep - 1)) == 0 {
+				checkpoints = append(checkpoints, uint32(i))
+			}
+			if data[i] < utf8.RuneSelf {
+				i++
+				runeCount++
+				continue
+			}
+			r, w := utf8.DecodeRuneInString(data[i:])
+			if r == utf8.RuneError && w == 1 {
+				invalidUTF8 = true
+				break
+			}
+			i += w
+			runeCount++
+		}
+		if !invalidUTF8 {
+			return &InputStream{
+				name:        "<empty>",
+				str:         data,
+				checkpoints: checkpoints,
+				size:        runeCount,
+			}
+		}
+	}
+
+	runes := []rune(data)
+	return &InputStream{
+		name: "<empty>",
+		data: runes,
+		size: len(runes),
+	}
 }
 
 func (is *InputStream) reset() {
 	is.index = 0
+	is.cachedRune = 0
+	is.cachedByte = 0
+}
+
+func (is *InputStream) byteOffset(runeIdx int) int {
+	if runeIdx <= 0 {
+		return 0
+	}
+	if runeIdx >= is.size {
+		return len(is.str)
+	}
+	if runeIdx == is.cachedRune {
+		return is.cachedByte
+	}
+	var pos, cur int
+	if runeIdx > is.cachedRune && runeIdx-is.cachedRune <= 16 {
+		cur = is.cachedRune
+		pos = is.cachedByte
+	} else {
+		cpIdx := runeIdx >> utf8CheckpointShift
+		pos = int(is.checkpoints[cpIdx])
+		cur = cpIdx << utf8CheckpointShift
+	}
+	for cur < runeIdx {
+		if is.str[pos] < utf8.RuneSelf {
+			pos++
+			cur++
+			continue
+		}
+		_, w := utf8.DecodeRuneInString(is.str[pos:])
+		pos += w
+		cur++
+	}
+	is.cachedRune = runeIdx
+	is.cachedByte = pos
+	return pos
 }
 
 // Consume moves the input pointer to the next character in the input stream
@@ -82,6 +170,18 @@ func (is *InputStream) LA(offset int) int {
 
 	if pos < 0 || pos >= is.size { // invalid
 		return TokenEOF
+	}
+
+	if is.ascii {
+		return int(is.str[pos])
+	}
+	if len(is.str) > 0 && is.data == nil {
+		bOff := is.byteOffset(pos)
+		if b := is.str[bOff]; b < utf8.RuneSelf {
+			return int(b)
+		}
+		r, _ := utf8.DecodeRuneInString(is.str[bOff:])
+		return int(r)
 	}
 
 	return int(is.data[pos])
@@ -123,11 +223,26 @@ func (is *InputStream) Seek(index int) {
 
 // GetText returns the text from the input stream from the start to the stop index
 func (is *InputStream) GetText(start int, stop int) string {
+	if is.size == 0 {
+		return ""
+	}
 	if stop >= is.size {
 		stop = is.size - 1
 	}
-	if start >= is.size {
+	if start >= is.size || stop < start {
 		return ""
+	}
+	if start < 0 {
+		start = 0
+	}
+
+	if is.ascii {
+		return is.str[start : stop+1]
+	}
+	if len(is.str) > 0 && is.data == nil {
+		startByte := is.byteOffset(start)
+		stopByte := is.byteOffset(stop + 1)
+		return is.str[startByte:stopByte]
 	}
 
 	return string(is.data[start : stop+1])
@@ -153,5 +268,8 @@ func (*InputStream) GetSourceName() string {
 
 // String returns the entire input stream as a string
 func (is *InputStream) String() string {
+	if len(is.str) > 0 && is.data == nil {
+		return is.str
+	}
 	return string(is.data)
 }

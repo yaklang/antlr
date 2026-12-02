@@ -111,7 +111,7 @@ func (p *BaseParser) reset() {
 	p.ctx = nil
 	p._SyntaxErrors = 0
 	p.SetTrace(nil)
-	p.precedenceStack = make([]int, 0)
+	p.precedenceStack = p.precedenceStack[:0]
 	p.precedenceStack.Push(0)
 	if p.Interpreter != nil {
 		p.Interpreter.reset()
@@ -696,5 +696,13 @@ func (p *BaseParser) SetTrace(trace *TraceListener) {
 		}
 		p.tracer = NewTraceListener(p)
 		p.AddParseListener(p.tracer)
+	}
+}
+
+// DetachCaches detaches DFA and PredictionContextCache references held by
+// the parser's interpreter so long-lived parse trees do not retain shared caches.
+func (p *BaseParser) DetachCaches() {
+	if p != nil && p.Interpreter != nil {
+		p.Interpreter.DetachCaches()
 	}
 }

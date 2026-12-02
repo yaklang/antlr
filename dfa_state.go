@@ -6,6 +6,7 @@ package antlr
 
 import (
 	"fmt"
+	"sync/atomic"
 )
 
 // PredPrediction maps a predicate to a predicted alternative.
@@ -20,6 +21,12 @@ func NewPredPrediction(pred SemanticContext, alt int) *PredPrediction {
 
 func (p *PredPrediction) String() string {
 	return "(" + fmt.Sprint(p.pred) + ", " + fmt.Sprint(p.alt) + ")"
+}
+
+// The slots have a fixed length once published. Writers hold the ATN edge lock
+// when replacing a table or updating a slot.
+type dfaEdgeTable struct {
+	slots []atomic.Pointer[DFAState]
 }
 
 // DFAState represents a set of possible [ATN] configurations. As Aho, Sethi,
@@ -50,7 +57,7 @@ type DFAState struct {
 
 	// edges elements point to the target of the symbol. Shift up by 1 so (-1)
 	// Token.EOF maps to the first element.
-	edges []*DFAState
+	edges atomic.Pointer[dfaEdgeTable]
 
 	isAcceptState bool
 
@@ -107,24 +114,63 @@ func (d *DFAState) GetAltSet() []int {
 	return alts
 }
 
-func (d *DFAState) getEdges() []*DFAState {
-	return d.edges
+func (d *DFAState) hasEdges() bool {
+	return d.edges.Load() != nil
 }
 
 func (d *DFAState) numEdges() int {
-	return len(d.edges)
+	tbl := d.edges.Load()
+	if tbl == nil {
+		return 0
+	}
+	return len(tbl.slots)
+}
+
+func (d *DFAState) getExistingEdge(i int) *DFAState {
+	return d.edges.Load().get(i)
+}
+
+func (tbl *dfaEdgeTable) get(i int) *DFAState {
+	if tbl == nil || uint(i) >= uint(len(tbl.slots)) {
+		return nil
+	}
+	return tbl.slots[i].Load()
 }
 
 func (d *DFAState) getIthEdge(i int) *DFAState {
-	return d.edges[i]
+	tbl := d.edges.Load()
+	if tbl == nil {
+		return nil
+	}
+	return tbl.slots[i].Load()
 }
 
-func (d *DFAState) setEdges(newEdges []*DFAState) {
-	d.edges = newEdges
+func (d *DFAState) initEdges(n int) {
+	d.edges.Store(&dfaEdgeTable{slots: make([]atomic.Pointer[DFAState], n)})
+}
+
+func (d *DFAState) growEdgesTo(minLen int) {
+	old := d.edges.Load()
+	if old != nil && len(old.slots) >= minLen {
+		return
+	}
+	// Grow geometrically so filling consecutive precedence levels takes linear total work.
+	if old != nil {
+		minLen = max(minLen, 2*len(old.slots))
+	}
+	newTbl := &dfaEdgeTable{slots: make([]atomic.Pointer[DFAState], minLen)}
+	if old != nil {
+		for i := range old.slots {
+			if edge := old.slots[i].Load(); edge != nil {
+				newTbl.slots[i].Store(edge)
+			}
+		}
+	}
+	d.edges.Store(newTbl)
 }
 
 func (d *DFAState) setIthEdge(i int, edge *DFAState) {
-	d.edges[i] = edge
+	d.edges.Load().slots[i].Store(edge)
 }
 
 func (d *DFAState) setPrediction(v int) {

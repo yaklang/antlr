@@ -116,6 +116,13 @@ func (l *LexerActionExecutor) fixOffsetBeforeMatch(offset int) *LexerActionExecu
 // of the token.
 // /
 func (l *LexerActionExecutor) execute(lexer Lexer, input CharStream, startIndex int) {
+	if len(l.lexerActions) == 1 {
+		action := l.lexerActions[0]
+		if _, indexed := action.(*LexerIndexedCustomAction); !indexed && !action.getIsPositionDependent() {
+			action.execute(lexer)
+			return
+		}
+	}
 	requiresSeek := false
 	stopIndex := input.Index()
 

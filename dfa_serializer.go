@@ -43,11 +43,9 @@ func (d *DFASerializer) String() string {
 	states := d.dfa.sortedStates()
 
 	for _, s := range states {
-		if s.edges != nil {
-			n := len(s.edges)
-
+		if n := s.numEdges(); n > 0 {
 			for j := 0; j < n; j++ {
-				t := s.edges[j]
+				t := s.getIthEdge(j)
 
 				if t != nil && t.stateNumber != 0x7FFFFFFF {
 					buf += d.GetStateString(s)
@@ -132,11 +130,9 @@ func (l *LexerDFASerializer) String() string {
 	for i := 0; i < len(states); i++ {
 		s := states[i]
 
-		if s.edges != nil {
-			n := len(s.edges)
-
+		if n := s.numEdges(); n > 0 {
 			for j := 0; j < n; j++ {
-				t := s.edges[j]
+				t := s.getIthEdge(j)
 
 				if t != nil && t.stateNumber != 0x7FFFFFFF {
 					buf += l.GetStateString(s)
