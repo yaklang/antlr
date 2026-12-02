@@ -19,14 +19,15 @@ const (
 // state. The semantic context is the tree of semantic predicates encountered
 // before reaching an ATN state.
 type ATNConfig struct {
-	precedenceFilterSuppressed     bool
+	// Keep pointers together and pack the three flags into one machine word.
 	state                          ATNState
-	alt                            int
-	context                        *PredictionContext
 	semanticContext                SemanticContext
-	reachesIntoOuterContext        int
-	cType                          int // lexerConfig or parserConfig
+	context                        *PredictionContext
 	lexerActionExecutor            *LexerActionExecutor
+	alt                            int
+	reachesIntoOuterContext        int
+	cType                          uint8 // lexerConfig or parserConfig
+	precedenceFilterSuppressed     bool
 	passedThroughNonGreedyDecision bool
 }
 

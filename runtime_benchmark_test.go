@@ -164,3 +164,35 @@ func BenchmarkRuleContextText(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkDeserializeIntervalSet(b *testing.B) {
+	// Unicode character classes in generated lexers contain sorted ranges.
+	const count = 512
+	data := []int32{1, count, 0}
+	for i := int32(0); i < count; i++ {
+		data = append(data, i*4, i*4+1)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		d := NewATNDeserializer(nil)
+		d.data = data
+		if len(d.readSets(nil, nil)[0].intervals) != count {
+			b.Fatal("incomplete character class")
+		}
+	}
+}
+
+func BenchmarkATNConfigCopy(b *testing.B) {
+	state := NewBasicState()
+	start := NewATNConfig6(state, 1, nil)
+	var recent [32]*ATNConfig
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		recent[i%len(recent)] = NewATNConfig4(start, state)
+	}
+	if recent[0].GetState() != state {
+		b.Fatal("incorrect copied state")
+	}
+}

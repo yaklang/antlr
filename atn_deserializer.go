@@ -11,16 +11,6 @@ import (
 
 const serializedVersion = 4
 
-type loopEndStateIntPair struct {
-	item0 *LoopEndState
-	item1 int
-}
-
-type blockStartStateIntPair struct {
-	item0 BlockStartState
-	item1 int
-}
-
 type ATNDeserializer struct {
 	options *ATNDeserializationOptions
 	data    []int32
@@ -93,9 +83,10 @@ func (a *ATNDeserializer) readATN() *ATN {
 func (a *ATNDeserializer) readStates(atn *ATN) {
 	nstates := a.readInt()
 
-	// Allocate worst case size.
-	loopBackStateNumbers := make([]loopEndStateIntPair, 0, nstates)
-	endStateNumbers := make([]blockStartStateIntPair, 0, nstates)
+	// Only block starts and loop ends carry a forward state reference.
+	// Keep serialized indices until all targets exist.
+	type stateLink struct{ from, to int32 }
+	var links []stateLink
 
 	// Preallocate states slice.
 	atn.states = make([]ATNState, 0, nstates)
@@ -113,27 +104,22 @@ func (a *ATNDeserializer) readStates(atn *ATN) {
 
 		s := a.stateFactory(stype, ruleIndex)
 
-		if stype == ATNStateLoopEnd {
-			loopBackStateNumber := a.readInt()
-
-			loopBackStateNumbers = append(loopBackStateNumbers, loopEndStateIntPair{s.(*LoopEndState), loopBackStateNumber})
-		} else if s2, ok := s.(BlockStartState); ok {
-			endStateNumber := a.readInt()
-
-			endStateNumbers = append(endStateNumbers, blockStartStateIntPair{s2, endStateNumber})
+		switch stype {
+		case ATNStateLoopEnd, ATNStateBlockStart, ATNStatePlusBlockStart, ATNStateStarBlockStart:
+			links = append(links, stateLink{int32(i), int32(a.readInt())})
 		}
 
 		atn.addState(s)
 	}
 
-	// Delay the assignment of loop back and end states until we know all the state
-	// instances have been initialized
-	for _, pair := range loopBackStateNumbers {
-		pair.item0.loopBackState = atn.states[pair.item1]
-	}
-
-	for _, pair := range endStateNumbers {
-		pair.item0.setEndState(atn.states[pair.item1].(*BlockEndState))
+	for _, link := range links {
+		target := atn.states[link.to]
+		switch state := atn.states[link.from].(type) {
+		case *LoopEndState:
+			state.loopBackState = target
+		case BlockStartState:
+			state.setEndState(target.(*BlockEndState))
+		}
 	}
 
 	numNonGreedyStates := a.readInt()
@@ -212,15 +198,32 @@ func (a *ATNDeserializer) readSets(_ *ATN, sets []*IntervalSet) []*IntervalSet {
 		n := a.readInt()
 		containsEOF := a.readInt()
 
+		if n > (len(a.data)-a.pos)/2 {
+			panic("truncated ATN interval set")
+		}
+		if n > 0 {
+			capacity := n
+			if containsEOF != 0 {
+				capacity++
+			}
+			iset.intervals = make([]Interval, 0, capacity)
+		}
 		if containsEOF != 0 {
-			iset.addOne(-1)
+			iset.addOne(TokenEOF)
 		}
 
+		// Generated sets normally list disjoint ranges in ascending order.
+		// Other encodings still go through the ordinary interval union.
+		maxStop := TokenEOF + 1
 		for j := 0; j < n; j++ {
-			i1 := a.readInt()
-			i2 := a.readInt()
-
-			iset.addRange(i1, i2)
+			lo, hi := a.readInt(), a.readInt()
+			interval := NewInterval(lo, hi+1)
+			if len(iset.intervals) == 0 || (lo > maxStop && lo <= hi) {
+				iset.intervals = append(iset.intervals, interval)
+			} else {
+				iset.addInterval(interval)
+			}
+			maxStop = max(maxStop, interval.Stop)
 		}
 	}
 
@@ -302,11 +305,18 @@ func (a *ATNDeserializer) readEdges(atn *ATN, sets []*IntervalSet) {
 func (a *ATNDeserializer) readDecisions(atn *ATN) {
 	ndecisions := a.readInt()
 
-	for i := 0; i < ndecisions; i++ {
+	if ndecisions <= 0 {
+		return
+	}
+	if ndecisions > len(a.data)-a.pos {
+		panic("truncated ATN decision table")
+	}
+	atn.DecisionToState = make([]DecisionState, ndecisions)
+	for i := range atn.DecisionToState {
 		s := a.readInt()
 		decState := atn.states[s].(DecisionState)
 
-		atn.DecisionToState = append(atn.DecisionToState, decState)
+		atn.DecisionToState[i] = decState
 		decState.setDecision(i)
 	}
 }

@@ -200,3 +200,57 @@ func TestRuleContextText(t *testing.T) {
 		t.Fatalf("mixed rule text = %q", got)
 	}
 }
+
+func TestDeserializedStateLinksAndDecisions(t *testing.T) {
+	// All three block starts point forward. One loop points backwards.
+	data := []int32{8,
+		ATNStateBlockStart, 0, 5,
+		ATNStatePlusBlockStart, 0, 6,
+		ATNStateStarBlockStart, 0, 7,
+		ATNStateLoopEnd, 0, 4,
+		ATNStateLoopEnd, 0, 0,
+		ATNStateBlockEnd, 0, ATNStateBlockEnd, 0, ATNStateBlockEnd, 0,
+		1, 2, 0, // non-greedy state 2, no precedence states
+		3, 2, 0, 1, // decision order differs from state order
+	}
+	d := NewATNDeserializer(nil)
+	d.data = data
+	atn := NewATN(ATNTypeParser, 1)
+	d.readStates(atn)
+	d.readDecisions(atn)
+	for i := 0; i < 3; i++ {
+		if atn.states[i].(BlockStartState).getEndState() != atn.states[5+i] {
+			t.Fatalf("incorrect end of block %d", i)
+		}
+	}
+	if atn.states[3].(*LoopEndState).loopBackState != atn.states[4] || atn.states[4].(*LoopEndState).loopBackState != atn.states[0] {
+		t.Fatal("incorrect loop targets")
+	}
+	for i, n := range []int{2, 0, 1} {
+		state := atn.DecisionToState[i]
+		if state != atn.states[n] || state.getDecision() != i || state.getNonGreedy() != (n == 2) {
+			t.Fatalf("incorrect decision %d", i)
+		}
+	}
+}
+
+func TestDeserializedIntervalSets(t *testing.T) {
+	for _, ranges := range [][]int32{nil, {0, 0}, {1, 2, 5, 8, 100, 200}, {7, 9, 2, 4, 5, 6, 1, 3}, {10, 20, 14, 15, 18, 25}} {
+		for _, eof := range []int32{0, 1} {
+			data := []int32{1, int32(len(ranges) / 2), eof}
+			d := NewATNDeserializer(nil)
+			d.data = append(data, ranges...)
+			s := d.readSets(nil, nil)[0]
+			want := NewIntervalSet()
+			if eof != 0 {
+				want.addOne(TokenEOF)
+			}
+			for i := 0; i < len(ranges); i += 2 {
+				want.addRange(int(ranges[i]), int(ranges[i+1]))
+			}
+			if !s.Equals(want) || d.pos != len(d.data) {
+				t.Fatalf("ranges %v EOF %d: got %v, want %v", ranges, eof, s.intervals, want.intervals)
+			}
+		}
+	}
+}
