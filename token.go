@@ -49,7 +49,6 @@ type BaseToken struct {
 	line       int    // line=1..n of the 1st character
 	column     int    // beginning of the line at which it occurs, 0..n-1
 	text       string // text of the token.
-	readOnly   bool
 }
 
 const (

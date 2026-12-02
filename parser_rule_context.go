@@ -7,6 +7,7 @@ package antlr
 import (
 	"slices"
 	"strconv"
+	"strings"
 )
 
 type ParserRuleContext interface {
@@ -95,16 +96,20 @@ func (prc *BaseParserRuleContext) CopyFrom(ctx *BaseParserRuleContext) {
 
 //go:noinline
 func (prc *BaseParserRuleContext) GetText() string {
-	if prc.GetChildCount() == 0 {
+	switch len(prc.children) {
+	case 0:
 		return ""
+	case 1:
+		return prc.children[0].(ParseTree).GetText()
+	case 2:
+		return prc.children[0].(ParseTree).GetText() + prc.children[1].(ParseTree).GetText()
 	}
 
-	var s string
+	var text strings.Builder
 	for _, child := range prc.children {
-		s += child.(ParseTree).GetText()
+		text.WriteString(child.(ParseTree).GetText())
 	}
-
-	return s
+	return text.String()
 }
 
 // EnterRule is called when any rule is entered.

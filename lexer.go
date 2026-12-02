@@ -191,14 +191,11 @@ func (b *BaseLexer) NextToken() Token {
 		panic("NextToken requires a non-nil input stream.")
 	}
 
-	tokenStartMarker := b.input.Mark()
-
-	// previously in finally block
-	defer func() {
-		// make sure we release marker after Match or
-		// unbuffered char stream will keep buffering
-		b.input.Release(tokenStartMarker)
-	}()
+	if lexerInputNeedsMark(b.input) {
+		input := b.input
+		marker := input.Mark()
+		defer input.Release(marker)
+	}
 
 	for {
 		if b.hitEOF {

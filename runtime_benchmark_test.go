@@ -112,3 +112,55 @@ func BenchmarkTokenFactory(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkLexerCachedRun(b *testing.B) {
+	// A word of 'a' characters followed by a cached failing edge.
+	start, word := NewDFAState(0, nil), NewDFAState(1, nil)
+	word.isAcceptState = true
+	word.setPrediction(1)
+	dfa := NewDFA(nil, 0)
+	dfa.setS0(start)
+	sim := NewLexerATNSimulator(nil, NewATN(ATNTypeLexer, 1), []*DFA{dfa}, nil)
+	sim.addDFAEdge(start, 'a', word, nil)
+	sim.addDFAEdge(word, 'a', word, nil)
+	sim.addDFAEdge(word, '!', ATNSimulatorError, nil)
+
+	for _, n := range []int{1, 64, 1024} {
+		source := strings.Repeat("a", n) + "!"
+		for _, tc := range []struct {
+			name string
+			in   CharStream
+		}{
+			{"ASCII", NewASCIIInputStream(source)}, {"Rune", NewInputStream(source)},
+		} {
+			b.Run(tc.name+"/"+strconv.Itoa(n), func(b *testing.B) {
+				b.ReportAllocs()
+				b.SetBytes(int64(n))
+				for i := 0; i < b.N; i++ {
+					tc.in.Seek(0)
+					if sim.Match(tc.in, 0) != 1 || tc.in.Index() != n {
+						b.Fatal("wrong end of token")
+					}
+				}
+			})
+		}
+	}
+}
+
+func BenchmarkRuleContextText(b *testing.B) {
+	tok := CommonTokenFactoryDEFAULT.Create(&TokenSourceCharStreamPair{}, 1, "word", 0, 0, 3, 1, 0)
+	for _, n := range []int{1, 2, 128, 1024} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			ctx := NewBaseParserRuleContext(nil, -1)
+			for i := 0; i < n; i++ {
+				ctx.AddTokenNode(tok)
+			}
+			b.SetBytes(int64(n * len(tok.GetText())))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				benchmarkText = ctx.GetText()
+			}
+		})
+	}
+}

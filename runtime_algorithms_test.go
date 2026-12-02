@@ -177,3 +177,26 @@ func TestTokenStreamIntervalText(t *testing.T) {
 		}
 	}
 }
+
+type contextWithTextOverride struct{ *BaseParserRuleContext }
+
+func (*contextWithTextOverride) GetText() string { return "override" }
+
+func TestRuleContextText(t *testing.T) {
+	ctx := NewBaseParserRuleContext(nil, -1)
+	if got := ctx.GetText(); got != "" {
+		t.Fatalf("empty rule text = %q", got)
+	}
+	nested := NewBaseParserRuleContext(ctx, 0)
+	ctx.AddChild(nested)
+	nested.AddChild(&contextWithTextOverride{NewBaseParserRuleContext(nested, 0)})
+	if got := ctx.GetText(); got != "override" {
+		t.Fatalf("unary rule text = %q", got)
+	}
+	pair := &TokenSourceCharStreamPair{charStream: NewInputStream("界")}
+	ctx.AddTokenNode(CommonTokenFactoryDEFAULT.Create(pair, 1, "", 0, 0, 0, 1, 0))
+	ctx.AddErrorNode(CommonTokenFactoryDEFAULT.Create(pair, 2, "?", 0, 0, 0, 1, 0))
+	if got := ctx.GetText(); got != "override界?" {
+		t.Fatalf("mixed rule text = %q", got)
+	}
+}

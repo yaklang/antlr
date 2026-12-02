@@ -83,14 +83,23 @@ func (l *LexerATNSimulator) copyState(simulator *LexerATNSimulator) {
 	l.startIndex = simulator.startIndex
 }
 
+// The built-in streams retain their entire input without markers.
+func lexerInputNeedsMark(input CharStream) bool {
+	switch input.(type) {
+	case *ASCIIInputStream, *InputStream:
+		return false
+	default:
+		return true
+	}
+}
+
 func (l *LexerATNSimulator) Match(input CharStream, mode int) int {
 	l.MatchCalls++
 	l.mode = mode
-	mark := input.Mark()
-
-	defer func() {
-		input.Release(mark)
-	}()
+	if lexerInputNeedsMark(input) {
+		mark := input.Mark()
+		defer input.Release(mark)
+	}
 
 	l.startIndex = input.Index()
 	l.prevAccept.reset()
@@ -103,7 +112,58 @@ func (l *LexerATNSimulator) Match(input CharStream, mode int) int {
 		return l.MatchATN(input)
 	}
 
+	if !runtimeConfig.lexerATNSimulatorDebug {
+		switch in := input.(type) {
+		case *ASCIIInputStream:
+			return l.matchCachedLexerEdges(in, s0, &in.index, in.data, nil)
+		case *InputStream:
+			return l.matchCachedLexerEdges(in, s0, &in.index, "", in.data)
+		}
+	}
 	return l.execATN(input, s0)
+}
+
+// Follow published DFA edges over the stream's string or rune buffer. Commit
+// the cursor and last accepting state before predicates or actions can observe
+// them. execATN handles cache misses and EOF transitions.
+func (l *LexerATNSimulator) matchCachedLexerEdges(input CharStream, state *DFAState, index *int, ascii string, runes []rune) int {
+	pos, line, column := *index, l.Line, l.CharPositionInLine
+	accept := *l.prevAccept
+	var target *DFAState
+	var ch int
+	for {
+		if state.isAcceptState {
+			accept = SimState{index: pos, line: line, column: column, dfaState: state}
+		}
+		if uint(pos) < uint(len(ascii)) {
+			ch = int(ascii[pos])
+		} else if uint(pos) < uint(len(runes)) {
+			ch = int(runes[pos])
+		} else {
+			break
+		}
+		if ch < LexerATNSimulatorMinDFAEdge || ch > LexerATNSimulatorMaxDFAEdge {
+			break
+		}
+		target = state.getExistingEdge(ch - LexerATNSimulatorMinDFAEdge)
+		if target == nil || target == ATNSimulatorError {
+			break
+		}
+		pos++
+		if ch == '\n' {
+			line++
+			column = 0
+		} else {
+			column++
+		}
+		state = target
+	}
+	*index, l.Line, l.CharPositionInLine = pos, line, column
+	*l.prevAccept = accept
+	if target == ATNSimulatorError {
+		return l.failOrAccept(l.prevAccept, input, state.configs, ch)
+	}
+	return l.execATN(input, state)
 }
 
 func (l *LexerATNSimulator) reset() {
