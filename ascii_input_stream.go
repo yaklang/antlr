@@ -1,10 +1,11 @@
 package antlr
 
+import "encoding/binary"
+
 // ASCIIInputStream implements CharStream directly over an ASCII string without
 // decoding into a []rune slice. Callers must ensure data contains only bytes
 // < 0x80 (or construct via NewZeroCopyInputStream).
 type ASCIIInputStream struct {
-	name  string
 	index int
 	data  string
 }
@@ -12,13 +13,13 @@ type ASCIIInputStream struct {
 var _ CharStream = (*ASCIIInputStream)(nil)
 
 func isASCIIString(s string) bool {
-	i := 0
-	for ; i+8 <= len(s); i += 8 {
-		if (s[i] | s[i+1] | s[i+2] | s[i+3] | s[i+4] | s[i+5] | s[i+6] | s[i+7]) >= 0x80 {
+	for len(s) >= 8 {
+		if binary.LittleEndian.Uint64([]byte(s[:8]))&0x8080808080808080 != 0 {
 			return false
 		}
+		s = s[8:]
 	}
-	for ; i < len(s); i++ {
+	for i := 0; i < len(s); i++ {
 		if s[i] >= 0x80 {
 			return false
 		}
@@ -28,10 +29,7 @@ func isASCIIString(s string) bool {
 
 // NewASCIIInputStream creates a CharStream backed directly by an ASCII string.
 func NewASCIIInputStream(data string) *ASCIIInputStream {
-	return &ASCIIInputStream{
-		name: "<empty>",
-		data: data,
-	}
+	return &ASCIIInputStream{data: data}
 }
 
 // NewZeroCopyInputStream returns a zero-copy ASCIIInputStream when data is
@@ -44,6 +42,7 @@ func NewZeroCopyInputStream(data string) CharStream {
 }
 
 // ResetString rebinds the stream to a new ASCII string and rewinds index to 0.
+// Tokens that read their text lazily must be consumed before rebinding.
 func (is *ASCIIInputStream) ResetString(data string) {
 	is.data = data
 	is.index = 0

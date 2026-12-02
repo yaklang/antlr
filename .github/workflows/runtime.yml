@@ -1,0 +1,27 @@
+name: Go runtime
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  algorithms:
+    name: Runtime algorithms
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Run correctness and race tests
+        run: go test -race -count=1 ./...
+      - name: Measure runtime algorithms
+        shell: bash
+        run: |
+          echo '```text' >> "$GITHUB_STEP_SUMMARY"
+          go test -run '^$' -bench . -benchmem -benchtime=100ms -cpu=1,4 ./... | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"

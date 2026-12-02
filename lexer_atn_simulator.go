@@ -182,7 +182,7 @@ func (l *LexerATNSimulator) execATN(input CharStream, ds0 *DFAState) int {
 		// position accurately reflect the state of the interpreter at the
 		// end of the token.
 		if t != TokenEOF {
-			l.Consume(input)
+			l.consume(input, t)
 		}
 		if target.isAcceptState {
 			l.captureSimState(l.prevAccept, input, target)
@@ -612,7 +612,10 @@ func (l *LexerATNSimulator) GetText(input CharStream) string {
 }
 
 func (l *LexerATNSimulator) Consume(input CharStream) {
-	curChar := input.LA(1)
+	l.consume(input, input.LA(1))
+}
+
+func (l *LexerATNSimulator) consume(input CharStream, curChar int) {
 	if curChar == int('\n') {
 		l.Line++
 		l.CharPositionInLine = 0

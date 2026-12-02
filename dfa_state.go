@@ -23,6 +23,12 @@ func (p *PredPrediction) String() string {
 	return "(" + fmt.Sprint(p.pred) + ", " + fmt.Sprint(p.alt) + ")"
 }
 
+// The slots have a fixed length once published. Writers hold the ATN edge lock
+// when replacing a table or updating a slot.
+type dfaEdgeTable struct {
+	slots []atomic.Pointer[DFAState]
+}
+
 // DFAState represents a set of possible [ATN] configurations. As Aho, Sethi,
 // Ullman p. 117 says: "The DFA uses its state to keep track of all possible
 // states the ATN can be in after reading each input symbol. That is to say,
@@ -45,10 +51,6 @@ func (p *PredPrediction) String() string {
 // A [DFAState] may have multiple references to a particular state, but with
 // different [ATN] contexts (with same or different alts) meaning that state was
 // reached via a different set of rule invocations.
-type dfaEdgeTable struct {
-	slots []atomic.Pointer[DFAState]
-}
-
 type DFAState struct {
 	stateNumber int
 	configs     *ATNConfigSet
@@ -144,24 +146,14 @@ func (d *DFAState) initEdges(n int) {
 	d.edges.Store(&dfaEdgeTable{slots: make([]atomic.Pointer[DFAState], n)})
 }
 
-func (d *DFAState) setEdges(newEdges []*DFAState) {
-	if newEdges == nil {
-		d.edges.Store(nil)
-		return
-	}
-	tbl := &dfaEdgeTable{slots: make([]atomic.Pointer[DFAState], len(newEdges))}
-	for i, edge := range newEdges {
-		if edge != nil {
-			tbl.slots[i].Store(edge)
-		}
-	}
-	d.edges.Store(tbl)
-}
-
 func (d *DFAState) growEdgesTo(minLen int) {
 	old := d.edges.Load()
 	if old != nil && len(old.slots) >= minLen {
 		return
+	}
+	// Grow geometrically so filling consecutive precedence levels takes linear total work.
+	if old != nil {
+		minLen = max(minLen, 2*len(old.slots))
 	}
 	newTbl := &dfaEdgeTable{slots: make([]atomic.Pointer[DFAState], minLen)}
 	if old != nil {

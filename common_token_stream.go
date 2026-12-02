@@ -6,6 +6,8 @@ package antlr
 
 import (
 	"strconv"
+	"strings"
+	"sync/atomic"
 )
 
 // CommonTokenStream is an implementation of TokenStream that loads tokens from
@@ -27,6 +29,9 @@ type CommonTokenStream struct {
 	// fetch: The check to prevent adding multiple EOF symbols into tokens is
 	// trivial with bt field.
 	fetchedEOF bool
+
+	// Concurrent readers may retain the backing array returned by GetAllTokens.
+	tokensExposed atomic.Bool
 
 	// index into [tokens] of the current token (next token to consume).
 	// tokens[p] should be LT(1). It is set to -1 when the stream is first
@@ -56,7 +61,17 @@ func NewCommonTokenStream(lexer Lexer, channel int) *CommonTokenStream {
 }
 
 // GetAllTokens returns all tokens currently pulled from the token source.
+// The slice remains valid across Reset and SetTokenSource. The token factory
+// determines the lifetime of the tokens themselves.
 func (c *CommonTokenStream) GetAllTokens() []Token {
+	c.tokensExposed.Store(true)
+	return c.tokens
+}
+
+// BorrowTokens returns the currently buffered tokens without fetching more.
+// The caller must finish using the slice before Reset or SetTokenSource so the
+// stream can reuse its backing array.
+func (c *CommonTokenStream) BorrowTokens() []Token {
 	return c.tokens
 }
 
@@ -68,9 +83,17 @@ func (c *CommonTokenStream) Release(_ int) {}
 
 func (c *CommonTokenStream) Reset() {
 	c.fetchedEOF = false
+	c.resetTokens()
+	c.Seek(0)
+}
+
+func (c *CommonTokenStream) resetTokens() {
+	if c.tokensExposed.Swap(false) {
+		c.tokens = make([]Token, 0, len(c.tokens))
+		return
+	}
 	clear(c.tokens)
 	c.tokens = c.tokens[:0]
-	c.Seek(0)
 }
 
 func (c *CommonTokenStream) Seek(index int) {
@@ -197,8 +220,7 @@ func (c *CommonTokenStream) GetTokenSource() TokenSource {
 // SetTokenSource resets the c token stream by setting its token source.
 func (c *CommonTokenStream) SetTokenSource(tokenSource TokenSource) {
 	c.tokenSource = tokenSource
-	clear(c.tokens)
-	c.tokens = c.tokens[:0]
+	c.resetTokens()
 	c.index = -1
 	c.fetchedEOF = false
 }
@@ -353,8 +375,11 @@ func (c *CommonTokenStream) GetTextFromInterval(interval Interval) string {
 		stop = len(c.tokens) - 1
 	}
 
-	s := ""
+	if start == stop && c.tokens[start].GetTokenType() != TokenEOF {
+		return c.tokens[start].GetText()
+	}
 
+	var text strings.Builder
 	for i := start; i < stop+1; i++ {
 		t := c.tokens[i]
 
@@ -362,10 +387,10 @@ func (c *CommonTokenStream) GetTextFromInterval(interval Interval) string {
 			break
 		}
 
-		s += t.GetText()
+		text.WriteString(t.GetText())
 	}
 
-	return s
+	return text.String()
 }
 
 // Fill gets all tokens from the lexer until EOF.

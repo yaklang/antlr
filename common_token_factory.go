@@ -59,8 +59,8 @@ func (c *CommonTokenFactory) createThin(ttype int, text string) Token {
 // slabs to avoid per-token heap allocations on large lexing runs. Emitted
 // tokens remain *CommonToken values and are safe to type-assert as such.
 //
-// Callers reusing an ArenaTokenFactory across inputs must call Reset only
-// after all tokens from the previous input are no longer needed.
+// Use a separate factory per concurrent lexer. Call Reset only after all
+// tokens from the previous input are no longer needed.
 type ArenaTokenFactory struct {
 	slabs    [][]CommonToken
 	slabIdx  int

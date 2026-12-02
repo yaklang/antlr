@@ -1,0 +1,114 @@
+package antlr
+
+import (
+	"strconv"
+	"strings"
+	"testing"
+)
+
+func BenchmarkDFACachedEdge(b *testing.B) {
+	sim := NewLexerATNSimulator(nil, NewATN(ATNTypeLexer, 1), nil, nil)
+	from, to := NewDFAState(0, nil), NewDFAState(1, nil)
+	sim.addDFAEdge(from, 'x', to, nil)
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			if sim.getExistingTargetState(from, 'x') != to {
+				b.Error("cached edge changed")
+				return
+			}
+		}
+	})
+}
+
+func BenchmarkPrecedenceGrowth(b *testing.B) {
+	start := NewStarLoopEntryState()
+	start.precedenceRuleDecision = true
+	to := NewDFAState(1, nil)
+	for _, levels := range []int{16, 256} {
+		b.Run(strconv.Itoa(levels), func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				dfa := NewDFA(start, 0)
+				for level := 0; level < levels; level++ {
+					dfa.setPrecedenceStartState(level, to)
+				}
+			}
+		})
+	}
+}
+
+var benchmarkText string
+
+func BenchmarkTokenIntervalText(b *testing.B) {
+	for _, n := range []int{1, 128, 1024} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			// Already buffered, as when a downstream visitor asks for matched text.
+			stream := &CommonTokenStream{fetchedEOF: true, tokens: make([]Token, n)}
+			tok := CommonTokenFactoryDEFAULT.Create(&TokenSourceCharStreamPair{}, 1, "word", 0, 0, 3, 1, 0)
+			for i := range stream.tokens {
+				stream.tokens[i] = tok
+			}
+			interval := NewInterval(0, n-1)
+			b.SetBytes(int64(n * len(tok.GetText())))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				benchmarkText = stream.GetTextFromInterval(interval)
+			}
+		})
+	}
+}
+
+var benchmarkInput CharStream
+
+func BenchmarkInputConstruction(b *testing.B) {
+	ascii := strings.Repeat("abcdefgh", 8192)
+	for _, sample := range []struct{ name, data string }{
+		{"ASCII", ascii}, {"UnicodeFirst", "界" + ascii}, {"UnicodeLast", ascii + "界"},
+	} {
+		b.Run(sample.name+"/Rune", func(b *testing.B) {
+			b.SetBytes(int64(len(sample.data)))
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				benchmarkInput = NewInputStream(sample.data)
+			}
+		})
+		b.Run(sample.name+"/Auto", func(b *testing.B) {
+			b.SetBytes(int64(len(sample.data)))
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				benchmarkInput = NewZeroCopyInputStream(sample.data)
+			}
+		})
+	}
+}
+
+func BenchmarkTokenFactory(b *testing.B) {
+	const count = 1024
+	source := &TokenSourceCharStreamPair{charStream: NewInputStream(strings.Repeat("x", count))}
+	for _, name := range []string{"Default", "FreshArena", "ReusedArena"} {
+		b.Run(name, func(b *testing.B) {
+			var tokens [count]Token
+			arena := NewArenaTokenFactory(0)
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				var f TokenFactory = CommonTokenFactoryDEFAULT
+				switch name {
+				case "FreshArena":
+					f = NewArenaTokenFactory(0)
+				case "ReusedArena":
+					arena.Reset()
+					f = arena
+				}
+				for j := range tokens {
+					tokens[j] = f.Create(source, 1, "", TokenDefaultChannel, j, j, 1, j)
+				}
+			}
+			if tokens[count-1].GetStart() != count-1 {
+				b.Fatal("wrong final token")
+			}
+		})
+	}
+}

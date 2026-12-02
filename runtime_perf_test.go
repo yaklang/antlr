@@ -1,7 +1,6 @@
 package antlr
 
 import (
-	"reflect"
 	"sync"
 	"testing"
 )
@@ -125,19 +124,23 @@ func (s *sliceStubLexer) NextToken() Token {
 func TestCommonTokenStreamReusesBackingSlice(t *testing.T) {
 	lex := &sliceStubLexer{BaseLexer: NewBaseLexer(NewASCIIInputStream("abcde"))}
 	ts := NewCommonTokenStream(lex, TokenDefaultChannel)
-	ts.Fill()
-	if len(ts.tokens) != 6 {
-		t.Fatalf("expected 6 tokens including EOF, got %d", len(ts.tokens))
+	if len(ts.BorrowTokens()) != 0 || lex.count != 0 {
+		t.Fatal("borrowing an empty stream fetched tokens")
 	}
-	origCap := cap(ts.tokens)
-	origPtr := reflect.ValueOf(ts.tokens[:cap(ts.tokens)]).Pointer()
+	ts.Fill()
+	view := ts.BorrowTokens()
+	if len(view) != 6 || view[5].GetTokenType() != TokenEOF {
+		t.Fatal("expected 6 borrowed tokens including EOF")
+	}
+	origCap, origPtr := cap(view), &view[0]
 
 	lex2 := &sliceStubLexer{BaseLexer: NewBaseLexer(NewASCIIInputStream("abcde"))}
 	ts.SetTokenSource(lex2)
 	if len(ts.tokens) != 0 || cap(ts.tokens) != origCap {
 		t.Fatalf("SetTokenSource did not preserve slice capacity: len=%d cap=%d origCap=%d", len(ts.tokens), cap(ts.tokens), origCap)
 	}
-	if ptr := reflect.ValueOf(ts.tokens[:cap(ts.tokens)]).Pointer(); ptr != origPtr {
+	ts.Fill()
+	if &ts.BorrowTokens()[0] != origPtr {
 		t.Fatalf("SetTokenSource reallocated backing array")
 	}
 }
@@ -165,7 +168,8 @@ func TestDFAStateLockFreeEdgesConcurrentRace(t *testing.T) {
 			if !states[0].hasEdges() {
 				states[0].initEdges(34)
 			}
-			states[0].setIthEdge((round%30)+1, states[(round+1)%len(states)])
+			symbol := round % 30
+			states[0].setIthEdge(symbol+1, states[symbol%len(states)])
 			atn.edgeMu.Unlock()
 		}
 	}()
@@ -176,10 +180,28 @@ func TestDFAStateLockFreeEdgesConcurrentRace(t *testing.T) {
 		go func(id int) {
 			defer wg.Done()
 			for round := 0; round < 2000; round++ {
-				_ = dfa.getPrecedenceStartState(round % 12)
-				_ = sim.getExistingTargetState(states[0], (round+id)%30)
+				prec := round % 12
+				if got := dfa.getPrecedenceStartState(prec); got != nil && got != states[prec] {
+					t.Errorf("precedence %d returned %p, want %p", prec, got, states[prec])
+					return
+				}
+				symbol := (round + id) % 30
+				if got := sim.getExistingTargetState(states[0], symbol); got != nil && got != states[symbol%len(states)] {
+					t.Errorf("symbol %d returned the wrong cached edge", symbol)
+					return
+				}
 			}
 		}(r)
 	}
 	wg.Wait()
+	for prec := 0; prec < 12; prec++ {
+		if dfa.getPrecedenceStartState(prec) != states[prec] {
+			t.Fatalf("lost precedence %d during growth", prec)
+		}
+	}
+	for symbol := 0; symbol < 30; symbol++ {
+		if sim.getExistingTargetState(states[0], symbol) != states[symbol%len(states)] {
+			t.Fatalf("lost cached edge for symbol %d", symbol)
+		}
+	}
 }
