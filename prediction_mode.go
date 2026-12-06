@@ -721,7 +721,7 @@ func (p *ParserATNSimulator) altSubsetSummary(configs *ATNConfigSet, stateOnly b
 		return summary.alt(), summary.single, summary.multi
 	}
 
-	table := &p.altSubsetScratch
+	table := &p.scratch.altSubsetScratch
 	need := nextPowerOfTwo(2 * len(configs.configs))
 	if len(table.slots) < need {
 		table.slots = make([]altSubsetEntry, need)

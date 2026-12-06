@@ -1,6 +1,9 @@
 package antlr
 
-import "sync/atomic"
+import (
+	"sync/atomic"
+	"unsafe"
+)
 
 var BasePredictionContextEMPTY = &PredictionContext{
 	cachedHash:  calculateEmptyHash(),
@@ -73,6 +76,26 @@ func (p *PredictionContextCache) length() int {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return p.count
+}
+
+// ApproxBytes estimates the storage for the table and the contexts it interns.
+// Shared parent contexts are counted through their own table entries.
+func (p *PredictionContextCache) ApproxBytes() int64 {
+	if p == nil {
+		return 0
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	bytes := int64(unsafe.Sizeof(*p)) +
+		int64(cap(p.slots))*int64(unsafe.Sizeof((*PredictionContext)(nil))) +
+		int64(p.count)*int64(unsafe.Sizeof(PredictionContext{}))
+	for _, ctx := range p.slots {
+		if ctx != nil {
+			bytes += int64(cap(ctx.parents))*int64(unsafe.Sizeof((*PredictionContext)(nil))) +
+				int64(cap(ctx.returnStates))*int64(unsafe.Sizeof(int(0)))
+		}
+	}
+	return bytes
 }
 
 func (p *PredictionContextCache) Clear() {

@@ -237,17 +237,6 @@ func (b *BaseRecognizer) GetErrorListenerDispatch() ErrorListener {
 	}
 }
 
-func (b *BaseRecognizer) hasCustomErrorListener() bool {
-	for _, l := range b.listeners {
-		switch l.(type) {
-		case nil, *DefaultErrorListener, *ConsoleErrorListener:
-		default:
-			return true
-		}
-	}
-	return false
-}
-
 // Sempred embedding structs need to override this if there are sempreds or actions
 // that the ATN interpreter needs to execute
 func (b *BaseRecognizer) Sempred(_ RuleContext, _ int, _ int) bool {

@@ -288,10 +288,23 @@ func TestPredictionContextArena(t *testing.T) {
 	}
 	permanent := arena.exportContext(w, shared)
 	generation := arena.gen
+	internSlots, mergeSlots := len(arena.slots), len(arena.merges.slots)
 	arena.reset()
-	if arena.gen == generation || len(arena.slots) != 0 || len(arena.merges.slots) != 0 ||
+	if arena.gen == generation || len(arena.slots) != internSlots || len(arena.merges.slots) != mergeSlots ||
+		len(arena.singletons) != 0 || len(arena.arrays) != 0 || len(arena.imports) != 0 || len(arena.exports) != 0 ||
+		arena.merges.count != 0 || arena.atWatermark() ||
 		permanent.Hash() != wide.Hash() || !wide.Equals(permanent) {
-		t.Fatal("arena reset retained intern entries or changed an exported context")
+		t.Fatal("arena reset lost capacity, retained entries, or changed an exported context")
+	}
+	for _, id := range arena.slots {
+		if id != 0 {
+			t.Fatal("arena reset retained an intern entry")
+		}
+	}
+	for _, entry := range arena.merges.slots {
+		if entry.mode != 0 {
+			t.Fatal("arena reset retained a merge entry")
+		}
 	}
 }
 
@@ -371,6 +384,9 @@ func TestLLDecisionCacheVerifiesLookahead(t *testing.T) {
 	parser := NewBaseParser(stream)
 	sim := NewParserATNSimulator(parser, atn, []*DFA{dfa}, NewPredictionContextCache())
 	parser.Interpreter = sim
+	if sim.scratch != nil {
+		t.Fatal("constructor acquired prediction scratch")
+	}
 	ctxID := sim.cachedRuleContextID(contexts[0])
 	if ctxID == pcEmptyID || sim.cachedRuleContextID(contexts[1]) != ctxID || dfa.getS0().getExistingEdge(2) != conflict {
 		t.Fatal("call sites must share a non-empty context ID and a conflict state")
@@ -393,8 +409,8 @@ func TestLLDecisionCacheVerifiesLookahead(t *testing.T) {
 	predict(0, 0, 1, 3)
 	predict(0, 0, 1, 3)
 
-	key := llDecisionEntry{gen: sim.pcArena.gen, revision: dfa.revision.Load(), decision: 0, dfaState: 1, outerCtxID: ctxID}
-	entry := sim.llDecisions[key.slot()]
+	key := llDecisionEntry{gen: sim.scratch.pcArena.gen, revision: dfa.revision.Load(), decision: 0, dfaState: 1, outerCtxID: ctxID}
+	entry := sim.scratch.llDecisions[key.slot()]
 	if entry.k != 2 || entry.tokens[0] != 1 || entry.tokens[1] != 2 {
 		t.Fatalf("stored the wrong prefix: %+v", entry)
 	}
@@ -408,9 +424,56 @@ func TestLLDecisionCacheVerifiesLookahead(t *testing.T) {
 	dfa.Clear()
 	dfa.setS0(start)
 	predict(0, 0, 1, 5)
+	sim.scratch.pcArena.gen = ^uint32(0)
+	sim.resetContextArena()
+	if sim.scratch.pcArena.gen != 1 || sim.scratch.llDecisions[key.slot()].k != 0 {
+		t.Fatal("arena generation wrap failed to invalidate cached decisions")
+	}
 	sim.DetachCaches()
-	if sim.llDecisions != nil || len(sim.pcArena.singletons) != 0 {
-		t.Fatal("detaching retained LL decisions or arena nodes")
+	if sim.scratch != nil {
+		t.Fatal("detaching retained prediction scratch")
+	}
+}
+
+type perfSyntaxErrorOnlyListener struct {
+	DefaultErrorListener
+}
+
+func (*perfSyntaxErrorOnlyListener) IgnoresPredictionReports() bool { return true }
+
+func TestSyntaxErrorOnlyListenersEnableLLCache(t *testing.T) {
+	atn, dfa, _, calls, contexts := perfLLDecision(nil)
+	stream := perfTokens(1, 2)
+	parser := NewBaseParser(stream)
+	sim := NewParserATNSimulator(parser, atn, []*DFA{dfa}, NewPredictionContextCache())
+	parser.Interpreter = sim
+	defer sim.DetachCaches()
+
+	syntaxOnly := &perfSyntaxErrorOnlyListener{}
+	proxy := NewProxyErrorListener([]ErrorListener{syntaxOnly, nil, &DefaultErrorListener{}})
+	if !proxy.IgnoresPredictionReports() {
+		t.Fatal("syntax-only proxy requested prediction reports")
+	}
+	parser.AddErrorListener(proxy)
+	for i := 0; i < 2; i++ {
+		if got := sim.AdaptivePredict(parser, stream, 0, contexts[0]); got != 1 {
+			t.Fatalf("prediction returned %d, want 1", got)
+		}
+	}
+	if calls.matches != 1 {
+		t.Fatalf("syntax-only listeners prevented LL memoization: %d LL calls", calls.matches)
+	}
+
+	diagnostic := NewDiagnosticErrorListener(false)
+	mixed := NewProxyErrorListener([]ErrorListener{syntaxOnly, nil, diagnostic})
+	if mixed.IgnoresPredictionReports() {
+		t.Fatal("proxy suppressed a diagnostic listener")
+	}
+	parser.RemoveErrorListeners()
+	parser.AddErrorListener(mixed)
+	if got := sim.AdaptivePredict(parser, stream, 0, contexts[0]); got != 1 || calls.matches != 2 || parser._SyntaxErrors != 2 {
+		t.Fatalf("diagnostic listener failed to receive prediction reports: alt=%d, LL calls=%d, reports=%d",
+			got, calls.matches, parser._SyntaxErrors)
 	}
 }
 
@@ -462,8 +525,13 @@ func TestLLDecisionCacheExclusions(t *testing.T) {
 					t.Fatalf("prediction returned %d, want 1", got)
 				}
 			}
-			if calls.matches != 2 || len(sim.llDecisions) != 0 || (test.listener && listener.fallbacks != 2) {
-				t.Fatalf("cached an excluded prediction: LL calls=%d, cache=%d, reports=%d", calls.matches, len(sim.llDecisions), listener.fallbacks)
+			if calls.matches != 2 || (test.listener && listener.fallbacks != 2) {
+				t.Fatalf("cached an excluded prediction: LL calls=%d, reports=%d", calls.matches, listener.fallbacks)
+			}
+			for _, entry := range sim.scratch.llDecisions {
+				if entry.k != 0 && entry.gen == sim.scratch.pcArena.gen {
+					t.Fatal("stored an excluded prediction")
+				}
 			}
 			if test.listener {
 				sim.DetachCaches()
@@ -484,7 +552,7 @@ func TestLLDecisionCacheExclusions(t *testing.T) {
 			entry.record(test.token)
 		}
 		sim.storeLLDecision(entry, test.alt, test.span)
-		if sim.llDecisions != nil {
+		if sim.scratch != nil {
 			t.Fatalf("accepted an out-of-range prediction: %+v", test)
 		}
 	}

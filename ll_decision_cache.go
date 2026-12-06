@@ -16,9 +16,7 @@ type llDecisionEntry struct {
 func (p *ParserATNSimulator) canCacheLLDecision(dfa *DFA, state *DFAState) bool {
 	return p.predictionMode == PredictionModeLL &&
 		!dfa.getPrecedenceDfa() && !state.configs.hasSemanticContext && state.predicates == nil &&
-		dfa.decision >= 0 && dfa.decision <= 1<<16-1 && state.stateNumber >= 0 && state.stateNumber <= 1<<31-1 &&
-		!runtimeConfig.parserATNSimulatorDebug && !runtimeConfig.parserATNSimulatorTraceATNSim &&
-		!runtimeConfig.parserATNSimulatorRetryDebug && !p.needsClonedReportSet()
+		dfa.decision >= 0 && dfa.decision <= 1<<16-1 && state.stateNumber >= 0 && state.stateNumber <= 1<<31-1
 }
 
 func (e llDecisionEntry) slot() uint32 {
@@ -36,10 +34,10 @@ func (e *llDecisionEntry) record(token int) {
 }
 
 func (p *ParserATNSimulator) lookupLLDecision(input TokenStream, startIndex int, key llDecisionEntry) int {
-	if len(p.llDecisions) == 0 {
+	if len(p.scratch.llDecisions) == 0 {
 		return ATNInvalidAltNumber
 	}
-	entry := &p.llDecisions[key.slot()]
+	entry := &p.scratch.llDecisions[key.slot()]
 	if entry.k == 0 || entry.gen != key.gen || entry.revision != key.revision ||
 		entry.decision != key.decision || entry.dfaState != key.dfaState || entry.outerCtxID != key.outerCtxID {
 		return ATNInvalidAltNumber
@@ -62,9 +60,10 @@ func (p *ParserATNSimulator) storeLLDecision(entry llDecisionEntry, alt, tokenSp
 		alt <= ATNInvalidAltNumber || alt != int(int16(alt)) {
 		return
 	}
-	if p.llDecisions == nil {
-		p.llDecisions = make([]llDecisionEntry, llDecisionCacheSize)
+	scratch := p.ensureScratch()
+	if scratch.llDecisions == nil {
+		scratch.llDecisions = make([]llDecisionEntry, llDecisionCacheSize)
 	}
 	entry.alt = int16(alt)
-	p.llDecisions[entry.slot()] = entry
+	scratch.llDecisions[entry.slot()] = entry
 }

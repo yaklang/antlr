@@ -4,7 +4,10 @@
 
 package antlr
 
-import "sync/atomic"
+import (
+	"sync/atomic"
+	"unsafe"
+)
 
 var nextDFARevision atomic.Uint64
 
@@ -127,6 +130,53 @@ func (d *DFA) Len() int {
 		return 0
 	}
 	return d.states.Len()
+}
+
+// ApproxBytes estimates the retained DFA storage, excluding the shared ATN
+// and prediction contexts. Edge sizes are sampled from their atomic snapshots.
+func (d *DFA) ApproxBytes() int64 {
+	if d == nil {
+		return 0
+	}
+	d.statesMu.RLock()
+	defer d.statesMu.RUnlock()
+	bytes := int64(unsafe.Sizeof(*d))
+	if s0 := d.getS0(); s0 != nil && (d.getPrecedenceDfa() || d.states == nil) {
+		bytes += s0.approxBytes()
+	}
+	if d.states != nil {
+		bytes += int64(unsafe.Sizeof(*d.states))
+		for _, bucket := range d.states.store {
+			// Approximate the hash map's key, value, and bucket overhead.
+			bytes += int64(unsafe.Sizeof(int(0)) + unsafe.Sizeof(bucket) + 8)
+			bytes += int64(cap(bucket)) * int64(unsafe.Sizeof((*DFAState)(nil)))
+			for _, state := range bucket {
+				bytes += state.approxBytes()
+			}
+		}
+	}
+	return bytes
+}
+
+func (d *DFAState) approxBytes() int64 {
+	bytes := int64(unsafe.Sizeof(*d))
+	if edges := d.edges.Load(); edges != nil {
+		bytes += int64(unsafe.Sizeof(*edges)) +
+			int64(cap(edges.compact))*int64(unsafe.Sizeof(dfaCompactEdge{})) +
+			int64(cap(edges.slots))*int64(unsafe.Sizeof(atomic.Pointer[DFAState]{}))
+	}
+	if configs := d.configs; configs != nil {
+		bytes += int64(unsafe.Sizeof(*configs))
+		if unsafe.SliceData(configs.configs) != &configs.configsBuf[0] {
+			bytes += int64(cap(configs.configs)) * int64(unsafe.Sizeof(ATNConfig{}))
+		}
+		if alts := configs.conflictingAlts; alts != nil {
+			bytes += int64(unsafe.Sizeof(*alts)) + int64(cap(alts.overflow))*int64(unsafe.Sizeof(uint64(0)))
+		}
+	}
+	bytes += int64(cap(d.predicates))*int64(unsafe.Sizeof((*PredPrediction)(nil))) +
+		int64(len(d.predicates))*int64(unsafe.Sizeof(PredPrediction{}))
+	return bytes
 }
 
 // Get returns a state that matches s if it is present in the DFA state set. We defer to this

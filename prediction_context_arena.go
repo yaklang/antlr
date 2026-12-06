@@ -41,14 +41,47 @@ type pcExportedContext struct {
 	revision uint64
 }
 
-func (a *pcArena) reset() {
-	gen := a.gen + 1
-	*a = pcArena{gen: gen}
+// reset invalidates every context ID and reports whether the generation wrapped.
+func (a *pcArena) reset() bool {
+	a.gen++
+	wrapped := a.gen == 0
+	if wrapped {
+		a.gen = 1
+	}
+	a.singletons = resetArenaSlice(a.singletons, 131072)
+	a.arrays = resetArenaSlice(a.arrays, 65536)
+	a.arrayParents = resetArenaSlice(a.arrayParents, 262144)
+	a.arrayStates = resetArenaSlice(a.arrayStates, 262144)
+	if len(a.slots) > 262144 {
+		a.slots = nil
+	}
+	clear(a.slots)
+	if len(a.merges.slots) > 262144 {
+		a.merges.slots = nil
+	}
+	clear(a.merges.slots)
+	a.merges.count = 0
+	if len(a.imports) > 65536 {
+		a.imports = nil
+	}
+	clear(a.imports)
+	if len(a.exports) > 65536 {
+		a.exports = nil
+	}
+	clear(a.exports)
+	return wrapped
+}
+
+func resetArenaSlice[T any](buf []T, maxCap int) []T {
+	if cap(buf) > maxCap {
+		return nil
+	}
+	return buf[:0]
 }
 
 func (a *pcArena) atWatermark() bool {
 	return len(a.singletons)+len(a.arrays)+len(a.imports) > 65536 ||
-		len(a.arrayParents) > 131072 || len(a.merges.slots) > 131072
+		len(a.arrayParents) > 131072 || a.merges.count*10 >= 131072*7
 }
 
 func (a *pcArena) hash(id pcID) int {
