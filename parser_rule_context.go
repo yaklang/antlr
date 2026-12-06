@@ -88,6 +88,20 @@ func (prc *BaseParserRuleContext) DetachParent() {
 	prc.parentCtx = nil
 }
 
+// DetachParseState releases the parent and exception and slims the boundary
+// tokens. It applies to this node; callers can walk the tree to slim children.
+func (prc *BaseParserRuleContext) DetachParseState() {
+	prc.parentCtx = nil
+	prc.exception = nil
+	slimParseTreeToken(prc.start)
+	slimParseTreeToken(prc.stop)
+}
+
+// Slim releases this node's parse state while preserving its tree contents.
+func (prc *BaseParserRuleContext) Slim() {
+	prc.DetachParseState()
+}
+
 func (prc *BaseParserRuleContext) GetChildren() []Tree {
 	return prc.children
 }

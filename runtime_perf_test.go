@@ -1,8 +1,10 @@
 package antlr
 
 import (
+	"strings"
 	"sync"
 	"testing"
+	"unsafe"
 )
 
 func TestASCIIInputStreamEquivalenceAndZeroCopy(t *testing.T) {
@@ -203,5 +205,412 @@ func TestDFAStateLockFreeEdgesConcurrentRace(t *testing.T) {
 		if sim.getExistingTargetState(states[0], symbol) != states[symbol%len(states)] {
 			t.Fatalf("lost cached edge for symbol %d", symbol)
 		}
+	}
+}
+
+func TestPredictionContextArena(t *testing.T) {
+	var arena pcArena
+	shared := NewPredictionContextCache()
+	if arena.importContext(nil) != pcNilID || arena.importContext(BasePredictionContextEMPTY) != pcEmptyID ||
+		arena.exportContext(pcNilID, shared) != nil || arena.exportContext(pcEmptyID, shared) != BasePredictionContextEMPTY {
+		t.Fatal("nil and empty must remain distinct")
+	}
+	if arena.singleton(pcNilID, BasePredictionContextEmptyReturnState) != pcEmptyID {
+		t.Fatal("singleton factory did not normalize the empty return state")
+	}
+	nilParent := NewBaseSingletonPredictionContext(nil, 4)
+	emptyParent := NewBaseSingletonPredictionContext(BasePredictionContextEMPTY, 4)
+	if arena.importContext(nilParent) == arena.importContext(emptyParent) {
+		t.Fatal("nil and empty singleton parents were conflated")
+	}
+
+	check := func(ctx *PredictionContext) pcID {
+		t.Helper()
+		id := arena.importContext(ctx)
+		copy := arena.exportContext(id, shared)
+		if !ctx.Equals(copy) || arena.hash(id) != ctx.Hash() || copy.Hash() != ctx.Hash() {
+			t.Fatalf("context round trip changed hash or equality: input=%v export=%v arena hash=%x", ctx, copy, arena.hash(id))
+		}
+		if arena.importContext(copy) != id {
+			t.Fatal("materialized context did not have its original ID")
+		}
+		return id
+	}
+	check(BasePredictionContextEMPTY)
+	check(nilParent)
+	check(emptyParent)
+
+	left, right := emptyParent, NewBaseSingletonPredictionContext(BasePredictionContextEMPTY, 5)
+	leftCopy := NewBaseSingletonPredictionContext(BasePredictionContextEMPTY, 4)
+	for i := 0; i < 80; i++ {
+		left = NewBaseSingletonPredictionContext(left, i)
+		right = NewBaseSingletonPredictionContext(right, i)
+		leftCopy = NewBaseSingletonPredictionContext(leftCopy, i)
+	}
+	l, r := check(left), check(right)
+	if check(leftCopy) != l {
+		t.Fatal("equal graphs built independently were assigned different IDs")
+	}
+	for _, wildcard := range []bool{false, true} {
+		want := merge(left, right, wildcard, nil)
+		if got := arena.merge(l, r, wildcard); got != check(want) || arena.merge(r, l, wildcard) != got {
+			t.Fatalf("deep merge diverged (wildcard=%t)", wildcard)
+		}
+	}
+
+	full := NewArrayPredictionContext([]*PredictionContext{left, nil}, []int{7, BasePredictionContextEmptyReturnState})
+	fullID := check(full)
+	if materialized := arena.exportContext(fullID, shared); materialized.GetParent(1) != nil || !materialized.hasEmptyPath() {
+		t.Fatalf("lost the full-context empty return slot: %v", materialized)
+	}
+	fullRight := NewArrayPredictionContext([]*PredictionContext{right, nil}, []int{7, BasePredictionContextEmptyReturnState})
+	fr := check(fullRight)
+	if got := arena.merge(fullID, fr, false); got != check(merge(full, fullRight, false, nil)) {
+		t.Fatal("array merge with empty return slot diverged")
+	}
+	if arena.merge(pcEmptyID, l, true) != pcEmptyID || arena.merge(pcEmptyID, l, false) == pcEmptyID {
+		t.Fatal("merge modes shared a result for an empty root")
+	}
+	mixedRoot := arena.exportContext(arena.merge(pcEmptyID, l, false), shared)
+	if !mixedRoot.hasEmptyPath() || mixedRoot.GetParent(mixedRoot.length()-1) != nil {
+		t.Fatal("full-context merge dropped the empty return path")
+	}
+
+	parents := make([]*PredictionContext, 32)
+	states := make([]int, len(parents))
+	for i := range states {
+		parents[i], states[i] = left, i
+	}
+	wide := NewArrayPredictionContext(parents, states)
+	w := check(wide)
+	if arena.merge(w, fullID, false) != check(merge(wide, full, false, nil)) {
+		t.Fatal("wide array merge diverged")
+	}
+	permanent := arena.exportContext(w, shared)
+	generation := arena.gen
+	arena.reset()
+	if arena.gen == generation || len(arena.slots) != 0 || len(arena.merges.slots) != 0 ||
+		permanent.Hash() != wide.Hash() || !wide.Equals(permanent) {
+		t.Fatal("arena reset retained intern entries or changed an exported context")
+	}
+}
+
+func perfTokens(tokenTypes ...int) *CommonTokenStream {
+	stream := &CommonTokenStream{fetchedEOF: true}
+	for i, kind := range append(tokenTypes, TokenEOF) {
+		token := NewCommonToken(emptyTokenSourcePair, kind, TokenDefaultChannel, i, i)
+		token.SetTokenIndex(i)
+		stream.tokens = append(stream.tokens, token)
+	}
+	return stream
+}
+
+func perfAddStates(atn *ATN, states ...ATNState) {
+	for _, state := range states {
+		state.SetRuleIndex(0)
+		atn.addState(state)
+	}
+}
+
+type countedAtomTransition struct {
+	*AtomTransition
+	matches int
+}
+
+func (t *countedAtomTransition) Matches(symbol, minVocab, maxVocab int) bool {
+	t.matches++
+	return t.AtomTransition.Matches(symbol, minVocab, maxVocab)
+}
+
+// Use a shared SLL conflict edge to exercise LL independently of the SLL
+// conflict heuristic. The LL ATN must inspect the token after this edge.
+func perfLLDecision(predicate func(ATNState) Transition) (*ATN, *DFA, *DFAState, *countedAtomTransition, [2]ParserRuleContext) {
+	atn := NewATN(ATNTypeParser, 4)
+	decision := NewBasicBlockStartState()
+	left, right := NewBasicState(), NewBasicState()
+	leftTail, rightTail := NewBasicState(), NewBasicState()
+	gate := NewBasicState()
+	stop := NewRuleStopState()
+	rule := NewRuleStartState()
+	callA, callB, follow := NewBasicState(), NewBasicState(), NewBasicState()
+	perfAddStates(atn, decision, left, right, leftTail, rightTail, gate, stop, rule, callA, callB, follow)
+	decision.AddTransition(NewEpsilonTransition(left, -1), -1)
+	decision.AddTransition(NewEpsilonTransition(right, -1), -1)
+	counter := &countedAtomTransition{AtomTransition: NewAtomTransition(leftTail, 1)}
+	if predicate != nil {
+		counter.AtomTransition = NewAtomTransition(gate, 1)
+		gate.AddTransition(predicate(leftTail), -1)
+	}
+	left.AddTransition(counter, -1)
+	right.AddTransition(NewAtomTransition(rightTail, 1), -1)
+	leftTail.AddTransition(NewAtomTransition(stop, 2), -1)
+	rightTail.AddTransition(NewAtomTransition(stop, 3), -1)
+	callA.AddTransition(NewRuleTransition(rule, 0, 0, follow), -1)
+	callB.AddTransition(NewRuleTransition(rule, 0, 0, follow), -1)
+	atn.defineDecisionState(decision)
+	dfa := NewDFA(decision, 0)
+	conflict := NewDFAState(1, nil)
+	conflict.configs.finalizeReadOnly()
+	conflict.requiresFullContext = true
+	start := NewDFAState(0, nil)
+	start.configs.finalizeReadOnly()
+	start.setParserEdge(2, conflict, atn.maxTokenType+2)
+	dfa.setS0(start)
+
+	root := NewBaseParserRuleContext(nil, -1)
+	contexts := [2]ParserRuleContext{
+		NewBaseParserRuleContext(root, callA.GetStateNumber()),
+		NewBaseParserRuleContext(root, callB.GetStateNumber()),
+	}
+	return atn, dfa, conflict, counter, contexts
+}
+
+func TestLLDecisionCacheVerifiesLookahead(t *testing.T) {
+	atn, dfa, conflict, calls, contexts := perfLLDecision(nil)
+	stream := perfTokens(1, 2, 1, 3)
+	parser := NewBaseParser(stream)
+	sim := NewParserATNSimulator(parser, atn, []*DFA{dfa}, NewPredictionContextCache())
+	parser.Interpreter = sim
+	ctxID := sim.cachedRuleContextID(contexts[0])
+	if ctxID == pcEmptyID || sim.cachedRuleContextID(contexts[1]) != ctxID || dfa.getS0().getExistingEdge(2) != conflict {
+		t.Fatal("call sites must share a non-empty context ID and a conflict state")
+	}
+
+	predict := func(index, site, want, wantRuns int) {
+		t.Helper()
+		stream.Seek(index)
+		if got := sim.AdaptivePredict(parser, stream, 0, contexts[site]); got != want || stream.Index() != index || parser.HasError() {
+			t.Fatalf("prediction at %d returned %d, want %d, index=%d, error=%v", index, got, want, stream.Index(), parser.GetError())
+		}
+		if calls.matches != wantRuns {
+			t.Fatalf("after prediction at %d, LL ran %d times, want %d", index, calls.matches, wantRuns)
+		}
+	}
+	predict(0, 0, 1, 1)
+	predict(0, 1, 1, 1)
+	predict(2, 1, 2, 2)
+	predict(2, 0, 2, 2)
+	predict(0, 0, 1, 3)
+	predict(0, 0, 1, 3)
+
+	key := llDecisionEntry{gen: sim.pcArena.gen, revision: dfa.revision.Load(), decision: 0, dfaState: 1, outerCtxID: ctxID}
+	entry := sim.llDecisions[key.slot()]
+	if entry.k != 2 || entry.tokens[0] != 1 || entry.tokens[1] != 2 {
+		t.Fatalf("stored the wrong prefix: %+v", entry)
+	}
+	if got := testing.AllocsPerRun(100, func() { sim.AdaptivePredict(parser, stream, 0, contexts[0]) }); got != 0 {
+		t.Fatalf("cached LL prediction allocated %.2f objects per call", got)
+	}
+
+	sim.resetContextArena()
+	predict(0, 0, 1, 4)
+	start := dfa.getS0()
+	dfa.Clear()
+	dfa.setS0(start)
+	predict(0, 0, 1, 5)
+	sim.DetachCaches()
+	if sim.llDecisions != nil || len(sim.pcArena.singletons) != 0 {
+		t.Fatal("detaching retained LL decisions or arena nodes")
+	}
+}
+
+type perfListener struct {
+	*DefaultErrorListener
+	fallbacks int
+	report    *ATNConfigSet
+}
+
+func (l *perfListener) ReportContextSensitivity(_ Parser, _ *DFA, _, _, _ int, configs *ATNConfigSet) {
+	if l.report == nil {
+		l.report = configs
+	}
+}
+
+func (l *perfListener) ReportAttemptingFullContext(_ Parser, _ *DFA, _, _ int, _ *BitSet, _ *ATNConfigSet) {
+	l.fallbacks++
+}
+
+func TestLLDecisionCacheExclusions(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		predicate func(ATNState) Transition
+		mode      int
+		listener  bool
+	}{
+		{name: "semantic predicate", mode: PredictionModeLL, predicate: func(target ATNState) Transition {
+			return NewPredicateTransition(target, 0, 0, false)
+		}},
+		{name: "precedence predicate", mode: PredictionModeLL, predicate: func(target ATNState) Transition {
+			return NewPrecedencePredicateTransition(target, 1)
+		}},
+		{name: "exact ambiguity detection", mode: PredictionModeLLExactAmbigDetection},
+		{name: "custom listener", mode: PredictionModeLL, listener: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			atn, dfa, _, calls, contexts := perfLLDecision(test.predicate)
+			stream := perfTokens(1, 2)
+			parser := NewBaseParser(stream)
+			sim := NewParserATNSimulator(parser, atn, []*DFA{dfa}, NewPredictionContextCache())
+			parser.Interpreter = sim
+			sim.SetPredictionMode(test.mode)
+			listener := &perfListener{DefaultErrorListener: &DefaultErrorListener{}}
+			if test.listener {
+				parser.AddErrorListener(listener)
+			}
+			for i := 0; i < 2; i++ {
+				if got := sim.AdaptivePredict(parser, stream, 0, contexts[0]); got != 1 {
+					t.Fatalf("prediction returned %d, want 1", got)
+				}
+			}
+			if calls.matches != 2 || len(sim.llDecisions) != 0 || (test.listener && listener.fallbacks != 2) {
+				t.Fatalf("cached an excluded prediction: LL calls=%d, cache=%d, reports=%d", calls.matches, len(sim.llDecisions), listener.fallbacks)
+			}
+			if test.listener {
+				sim.DetachCaches()
+				if listener.report == nil || len(listener.report.configs) == 0 ||
+					listener.report.configs[0].contextArena != nil || listener.report.configs[0].GetContext() == nil {
+					t.Fatal("retained report lost its configurations after arena reset")
+				}
+			}
+		})
+	}
+
+	var sim ParserATNSimulator
+	for _, test := range []struct{ count, token, span, alt int }{
+		{17, 1, 17, 1}, {1, 32768, 1, 1}, {1, 1, 17, 1}, {1, 1, 1, 32768}, {0, 1, 1, 1},
+	} {
+		var entry llDecisionEntry
+		for i := 0; i < test.count; i++ {
+			entry.record(test.token)
+		}
+		sim.storeLLDecision(entry, test.alt, test.span)
+		if sim.llDecisions != nil {
+			t.Fatalf("accepted an out-of-range prediction: %+v", test)
+		}
+	}
+}
+
+func TestParserDFASparsePromotionAndAllocations(t *testing.T) {
+	atn := NewATN(ATNTypeParser, 17)
+	decision := NewBasicBlockStartState()
+	rule := NewRuleStartState()
+	call, body, follow, other := NewBasicState(), NewBasicState(), NewBasicState(), NewBasicState()
+	stop := NewRuleStopState()
+	perfAddStates(atn, decision, rule, call, body, follow, other, stop)
+	decision.AddTransition(NewEpsilonTransition(call, -1), -1)
+	decision.AddTransition(NewEpsilonTransition(other, -1), -1)
+	call.AddTransition(NewRuleTransition(rule, 0, 0, follow), -1)
+	rule.AddTransition(NewEpsilonTransition(body, -1), -1)
+	body.AddTransition(NewRangeTransition(stop, 1, 16), -1)
+	other.AddTransition(NewAtomTransition(stop, 17), -1)
+	atn.defineDecisionState(decision)
+	dfa := NewDFA(decision, 0)
+	cache := NewPredictionContextCache()
+	newPredictor := func(token int) (*BaseParser, *ParserATNSimulator, *CommonTokenStream) {
+		stream := perfTokens(token)
+		parser := NewBaseParser(stream)
+		sim := NewParserATNSimulator(parser, atn, []*DFA{dfa}, cache)
+		parser.Interpreter = sim
+		sim.SetPredictionMode(PredictionModeSLL)
+		return parser, sim, stream
+	}
+	parser, sim, stream := newPredictor(1)
+	for token := 1; token <= 8; token++ {
+		stream.tokens[0].(*CommonToken).tokenType = token
+		if alt := sim.AdaptivePredict(parser, stream, 0, ParserRuleContextEmpty); alt != 1 {
+			t.Fatalf("sparse edge %d predicted %d", token, alt)
+		}
+	}
+	start := dfa.getS0()
+	sparse := start.edges.Load()
+	if len(sparse.compact) != 8 || len(sparse.slots) != 0 || !strings.Contains(dfa.String(nil, nil), "-8->") {
+		t.Fatal("eight outgoing symbols should remain sparse and serializable")
+	}
+
+	exerciseEdges := func(token int) {
+		parser, sim, stream := newPredictor(token)
+		want := 1
+		if token == 17 {
+			want = 2
+		}
+		for i := 0; i < 20; i++ {
+			if alt := sim.AdaptivePredict(parser, stream, 0, ParserRuleContextEmpty); alt != want {
+				t.Errorf("edge %d predicted %d, want %d", token, alt, want)
+			}
+			_ = dfa.String(nil, nil)
+		}
+	}
+	var workers sync.WaitGroup
+	for token := 9; token <= 17; token++ {
+		if unsafe.Sizeof(atn.stateMu) == 0 {
+			// antlr.nomutex only supports serial access to shared caches.
+			exerciseEdges(token)
+			continue
+		}
+		workers.Add(1)
+		go func(token int) {
+			defer workers.Done()
+			exerciseEdges(token)
+		}(token)
+	}
+	workers.Wait()
+
+	dense := start.edges.Load()
+	if len(dense.slots) != 19 || dense.compact != nil || sparse.get(10) != nil {
+		t.Fatal("promotion failed or mutated the preceding sparse snapshot")
+	}
+	target := start.getExistingEdge(2)
+	for i := 2; i <= 17; i++ {
+		if start.getIthEdge(i) != target {
+			t.Fatalf("edge %d lost its canonical target", i)
+		}
+	}
+	if dfa.Len() != 3 || target.configs.configs[0].contextArena != nil ||
+		target.configs.configs[0].GetContext() == nil || cache.length() == 0 {
+		t.Fatal("shared configs did not retain a materialized canonical context")
+	}
+	if n := testing.AllocsPerRun(100, func() { sim.AdaptivePredict(parser, stream, 0, ParserRuleContextEmpty) }); n != 0 {
+		t.Fatalf("warm SLL prediction allocated %.2f objects per call", n)
+	}
+	if n := testing.AllocsPerRun(100, func() {
+		if got := sim.computeTargetState(dfa, start, 1, nil); got != target {
+			panic("duplicate DFA target")
+		}
+	}); n != 0 {
+		t.Fatalf("SLL simulation with existing DFA target allocated %.2f objects per call", n)
+	}
+}
+
+func TestATNConfigSetPreservesPublicAddIdentity(t *testing.T) {
+	state := NewBasicState()
+	left := NewATNConfig6(state, 1, NewBaseSingletonPredictionContext(BasePredictionContextEMPTY, 8))
+	right := NewATNConfig6(state, 1, NewBaseSingletonPredictionContext(BasePredictionContextEMPTY, 9))
+	set := NewATNConfigSet(true)
+	set.Add(left, nil)
+	set.Add(right, nil)
+	if left.GetContext().length() != 2 || set.Hash() != 31+left.Hash() || !set.ContainsFast(right) {
+		t.Fatal("merging an added configuration did not update the caller's configuration")
+	}
+	left.SetContext(BasePredictionContextEMPTY)
+	if set.Hash() != 31+left.Hash() {
+		t.Fatal("external mutation of the added configuration stopped being visible")
+	}
+}
+
+func TestParseTreeSlimPreservesTextAndSpans(t *testing.T) {
+	source := &TokenSourceCharStreamPair{charStream: NewInputStream("hello")}
+	token := NewCommonToken(source, 1, TokenDefaultChannel, 0, 4)
+	token.SetTokenIndex(4)
+	root := NewBaseParserRuleContext(nil, -1)
+	rule := NewBaseParserRuleContext(root, 1)
+	rule.SetStart(token)
+	rule.SetStop(token)
+	node := rule.AddTokenNode(token)
+	want := rule.GetSourceInterval()
+	rule.Slim()
+	node.DetachParseState()
+	if rule.GetParent() != nil || node.GetParent() != nil || token.GetInputStream() != nil ||
+		rule.GetSourceInterval() != want || rule.GetText() != "hello" || rule.GetChildCount() != 1 {
+		t.Fatal("slimming changed tree text or spans, or retained parse state")
 	}
 }

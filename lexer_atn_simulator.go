@@ -150,7 +150,7 @@ func (l *LexerATNSimulator) matchCachedLexerEdgesUTF8(in *InputStream, state *DF
 			target = nil
 			break
 		}
-		target = edges.get(ch - LexerATNSimulatorMinDFAEdge)
+		target = edges.getDense(ch - LexerATNSimulatorMinDFAEdge)
 		if target == nil || target == ATNSimulatorError {
 			break
 		}
@@ -203,7 +203,7 @@ func (l *LexerATNSimulator) matchCachedLexerEdges(input CharStream, state *DFASt
 		if ch < LexerATNSimulatorMinDFAEdge || ch > LexerATNSimulatorMaxDFAEdge {
 			break
 		}
-		target = edges.get(ch - LexerATNSimulatorMinDFAEdge)
+		target = edges.getDense(ch - LexerATNSimulatorMinDFAEdge)
 		if target == nil || target == ATNSimulatorError {
 			break
 		}
@@ -394,7 +394,8 @@ func (l *LexerATNSimulator) getReachableConfigSet(input CharStream, closure *ATN
 	// than a runtimeConfig that already reached an accept state for the same rule
 	SkipAlt := ATNInvalidAltNumber
 
-	for _, cfg := range closure.configs {
+	for i := range closure.configs {
+		cfg := closure.configAt(i)
 		currentAltReachedAcceptState := cfg.GetAlt() == SkipAlt
 		if currentAltReachedAcceptState && cfg.passedThroughNonGreedyDecision {
 			continue
@@ -484,11 +485,11 @@ func (l *LexerATNSimulator) closure(input CharStream, config *ATNConfig, configs
 
 		if config.context == nil || config.context.hasEmptyPath() {
 			if config.context == nil || config.context.isEmpty() {
-				configs.Add(config, nil)
+				configs.addConfigValue(*config, nil)
 				return true
 			}
 
-			configs.Add(NewLexerATNConfig2(config, config.state, BasePredictionContextEMPTY), nil)
+			configs.addConfigValue(*NewLexerATNConfig2(config, config.state, BasePredictionContextEMPTY), nil)
 			currentAltReachedAcceptState = true
 		}
 		if config.context != nil && !config.context.isEmpty() {
@@ -506,7 +507,7 @@ func (l *LexerATNSimulator) closure(input CharStream, config *ATNConfig, configs
 	// optimization
 	if !config.state.GetEpsilonOnlyTransitions() {
 		if !currentAltReachedAcceptState || !config.passedThroughNonGreedyDecision {
-			configs.Add(config, nil)
+			configs.addConfigValue(*config, nil)
 		}
 	}
 	for j := 0; j < len(config.state.GetTransitions()); j++ {
@@ -688,7 +689,8 @@ func (l *LexerATNSimulator) addDFAState(configs *ATNConfigSet, suppressEdge bool
 	proposed := NewDFAState(-1, configs)
 	var firstConfigWithRuleStopState *ATNConfig
 
-	for _, cfg := range configs.configs {
+	for i := range configs.configs {
+		cfg := configs.configAt(i)
 		_, ok := cfg.GetState().(*RuleStopState)
 
 		if ok {

@@ -26,7 +26,14 @@ func (p *PredPrediction) String() string {
 // The slots have a fixed length once published. Writers hold the ATN edge lock
 // when replacing a table or updating a slot.
 type dfaEdgeTable struct {
-	slots []atomic.Pointer[DFAState]
+	slots   []atomic.Pointer[DFAState]
+	compact []dfaCompactEdge
+	size    int
+}
+
+type dfaCompactEdge struct {
+	target *DFAState
+	idx    int32
 }
 
 // DFAState represents a set of possible [ATN] configurations. As Aho, Sethi,
@@ -102,8 +109,8 @@ func (d *DFAState) GetAltSet() []int {
 	var alts []int
 
 	if d.configs != nil {
-		for _, c := range d.configs.configs {
-			alts = append(alts, c.GetAlt())
+		for i := range d.configs.configs {
+			alts = append(alts, d.configs.configAt(i).GetAlt())
 		}
 	}
 
@@ -123,6 +130,9 @@ func (d *DFAState) numEdges() int {
 	if tbl == nil {
 		return 0
 	}
+	if tbl.compact != nil {
+		return tbl.size
+	}
 	return len(tbl.slots)
 }
 
@@ -131,6 +141,26 @@ func (d *DFAState) getExistingEdge(i int) *DFAState {
 }
 
 func (tbl *dfaEdgeTable) get(i int) *DFAState {
+	if tbl == nil || i < 0 {
+		return nil
+	}
+	if tbl.compact == nil {
+		if i < len(tbl.slots) {
+			return tbl.slots[i].Load()
+		}
+		return nil
+	}
+	if i < tbl.size {
+		for _, edge := range tbl.compact {
+			if int(edge.idx) == i {
+				return edge.target
+			}
+		}
+	}
+	return nil
+}
+
+func (tbl *dfaEdgeTable) getDense(i int) *DFAState {
 	if tbl == nil || uint(i) >= uint(len(tbl.slots)) {
 		return nil
 	}
@@ -138,11 +168,7 @@ func (tbl *dfaEdgeTable) get(i int) *DFAState {
 }
 
 func (d *DFAState) getIthEdge(i int) *DFAState {
-	tbl := d.edges.Load()
-	if tbl == nil {
-		return nil
-	}
-	return tbl.slots[i].Load()
+	return d.getExistingEdge(i)
 }
 
 func (d *DFAState) initEdges(n int) {
@@ -151,8 +177,16 @@ func (d *DFAState) initEdges(n int) {
 
 func (d *DFAState) growEdgesTo(minLen int) {
 	old := d.edges.Load()
-	if old != nil && len(old.slots) >= minLen {
-		return
+	if old != nil {
+		if old.compact != nil {
+			if minLen > old.size {
+				d.edges.Store(&dfaEdgeTable{compact: old.compact, size: minLen})
+			}
+			return
+		}
+		if len(old.slots) >= minLen {
+			return
+		}
 	}
 	// Grow geometrically so filling consecutive precedence levels takes linear total work.
 	if old != nil {
@@ -170,7 +204,69 @@ func (d *DFAState) growEdgesTo(minLen int) {
 }
 
 func (d *DFAState) setIthEdge(i int, edge *DFAState) {
-	d.edges.Load().slots[i].Store(edge)
+	tbl := d.edges.Load()
+	if tbl.compact != nil {
+		d.setParserEdge(i, edge, tbl.size)
+		return
+	}
+	tbl.slots[i].Store(edge)
+}
+
+// setParserEdge is called with edgeMu held. Readers only see fully initialized
+// compact snapshots or dense tables whose slots can be updated atomically.
+func (d *DFAState) setParserEdge(i int, target *DFAState, size int) {
+	old := d.edges.Load()
+	if old != nil && old.compact == nil {
+		old.slots[i].Store(target)
+		return
+	}
+	var edges []dfaCompactEdge
+	if old != nil {
+		edges = old.compact
+	}
+	pos := 0
+	for pos < len(edges) && int(edges[pos].idx) < i {
+		pos++
+	}
+	exists := pos < len(edges) && int(edges[pos].idx) == i
+	if exists && edges[pos].target == target {
+		return
+	}
+	if !exists && (len(edges) == 8 || i > 1<<31-1) {
+		table := &dfaEdgeTable{slots: make([]atomic.Pointer[DFAState], size)}
+		for _, edge := range edges {
+			table.slots[edge.idx].Store(edge.target)
+		}
+		table.slots[i].Store(target)
+		d.edges.Store(table)
+		return
+	}
+	n := len(edges)
+	if !exists {
+		if target == nil {
+			return
+		}
+		n++
+	} else if target == nil {
+		n--
+	}
+	capacity := max(2, cap(edges))
+	if n > capacity {
+		capacity *= 2
+	}
+	compact := make([]dfaCompactEdge, n, capacity)
+	copy(compact, edges[:pos])
+	if target == nil {
+		copy(compact[pos:], edges[pos+1:])
+	} else {
+		compact[pos] = dfaCompactEdge{target: target, idx: int32(i)}
+		if exists {
+			copy(compact[pos+1:], edges[pos+1:])
+		} else {
+			copy(compact[pos+1:], edges[pos:])
+		}
+	}
+	d.edges.Store(&dfaEdgeTable{compact: compact, size: size})
 }
 
 func (d *DFAState) setPrediction(v int) {
@@ -191,8 +287,12 @@ func (d *DFAState) String() string {
 }
 
 func (d *DFAState) Hash() int {
+	return hashDFAConfigs(d.configs.Hash())
+}
+
+func hashDFAConfigs(configsHash int) int {
 	h := murmurInit(7)
-	h = murmurUpdate(h, d.configs.Hash())
+	h = murmurUpdate(h, configsHash)
 	return murmurFinish(h, 1)
 }
 

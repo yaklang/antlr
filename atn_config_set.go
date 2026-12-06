@@ -11,62 +11,7 @@ import (
 const (
 	atnConfigInlineLookupCap = 6
 	atnConfigInlineSliceCap  = 8
-	atnConfigArenaChunkSize  = 256
-	atnConfigArenaMaxChunks  = 4
 )
-
-type atnConfigArena struct {
-	chunks   [][]ATNConfig
-	chunkIdx int
-	offset   int
-}
-
-func (a *atnConfigArena) allocCopy(v ATNConfig) *ATNConfig {
-	if a.chunkIdx < len(a.chunks) {
-		ch := a.chunks[a.chunkIdx]
-		if a.offset < len(ch) {
-			ptr := &ch[a.offset]
-			a.offset++
-			*ptr = v
-			return ptr
-		}
-		a.chunkIdx++
-		a.offset = 0
-		if a.chunkIdx < len(a.chunks) {
-			ch = a.chunks[a.chunkIdx]
-			ptr := &ch[0]
-			a.offset = 1
-			*ptr = v
-			return ptr
-		}
-	}
-	ch := make([]ATNConfig, atnConfigArenaChunkSize)
-	a.chunks = append(a.chunks, ch)
-	a.chunkIdx = len(a.chunks) - 1
-	a.offset = 1
-	ch[0] = v
-	return &ch[0]
-}
-
-func (a *atnConfigArena) reset() {
-	for i := 0; i < len(a.chunks); i++ {
-		used := len(a.chunks[i])
-		if i == a.chunkIdx {
-			used = a.offset
-		} else if i > a.chunkIdx {
-			break
-		}
-		if used > 0 {
-			clear(a.chunks[i][:used])
-		}
-	}
-	if len(a.chunks) > atnConfigArenaMaxChunks {
-		clear(a.chunks[atnConfigArenaMaxChunks:])
-		a.chunks = a.chunks[:atnConfigArenaMaxChunks]
-	}
-	a.chunkIdx = 0
-	a.offset = 0
-}
 
 type atnConfigLookupSlot struct {
 	idx  int32 // 1-based index into configs, 0 = empty
@@ -81,11 +26,15 @@ type ATNConfigSet struct {
 	hashCached bool
 
 	// configs is the added elements that did not match an existing key
-	configs    []*ATNConfig
-	configsBuf [atnConfigInlineSliceCap]*ATNConfig
+	configs    []ATNConfig
+	configsBuf [atnConfigInlineSliceCap]ATNConfig
 
 	lookup []atnConfigLookupSlot
-	arena  *atnConfigArena
+	arena  *pcArena
+
+	// Public Add retains the caller's configuration identity. Runtime callers
+	// insert values directly and leave this map nil.
+	aliases map[int]*ATNConfig
 
 	// TODO: These fields make me pretty uncomfortable, but it is nice to pack up
 	// info together because it saves re-computation. Can we track conflicts as they
@@ -123,8 +72,8 @@ type ATNConfigSet struct {
 // Alts returns the combined set of alts for all the configurations in this set.
 func (b *ATNConfigSet) Alts() *BitSet {
 	alts := NewBitSet()
-	for _, it := range b.configs {
-		alts.add(it.GetAlt())
+	for i := range b.configs {
+		alts.add(b.configAt(i).GetAlt())
 	}
 	return alts
 }
@@ -179,8 +128,8 @@ func (b *ATNConfigSet) rebuildLookup(newCap int) {
 		lookup = make([]atnConfigLookupSlot, newCap)
 	}
 	mask := uint32(newCap - 1)
-	for i, cfg := range b.configs {
-		hv := atnConfigLookupHash(cfg, b.ordered)
+	for i := range b.configs {
+		hv := atnConfigLookupHash(b.configAt(i), b.ordered)
 		idx := hv & mask
 		for lookup[idx].idx != 0 {
 			idx = (idx + 1) & mask
@@ -190,19 +139,8 @@ func (b *ATNConfigSet) rebuildLookup(newCap int) {
 	b.lookup = lookup
 }
 
-func (b *ATNConfigSet) resetForReuse(fullCtx bool, arena *atnConfigArena) {
-	if cap(b.configs) > 4096 {
-		b.configs = b.configsBuf[:0]
-	} else {
-		clear(b.configs)
-		b.configs = b.configs[:0]
-	}
-	if len(b.lookup) > 4096 {
-		b.lookup = nil
-	} else if len(b.lookup) > 0 {
-		clear(b.lookup)
-		b.lookup = b.lookup[:0]
-	}
+func (b *ATNConfigSet) resetForReuse(fullCtx bool, arena *pcArena) {
+	b.clearScratch()
 	b.cachedHash = -1
 	b.hashCached = false
 	b.conflictingAlts = nil
@@ -215,7 +153,30 @@ func (b *ATNConfigSet) resetForReuse(fullCtx bool, arena *atnConfigArena) {
 	b.arena = arena
 }
 
-func (b *ATNConfigSet) cloneSet() *ATNConfigSet {
+func (b *ATNConfigSet) clearScratch() {
+	clear(b.configs)
+	if cap(b.configs) > 16384 || b.configs == nil {
+		b.configs = b.configsBuf[:0]
+	} else {
+		b.configs = b.configs[:0]
+	}
+	if cap(b.lookup) > 32768 {
+		b.lookup = nil
+	} else {
+		b.lookup = b.lookup[:0]
+	}
+}
+
+func (b *ATNConfigSet) configAt(i int) *ATNConfig {
+	if b.aliases != nil {
+		if config := b.aliases[i]; config != nil {
+			return config
+		}
+	}
+	return &b.configs[i]
+}
+
+func (b *ATNConfigSet) cloneSet(shared *PredictionContextCache) *ATNConfigSet {
 	out := &ATNConfigSet{
 		cachedHash:           b.cachedHash,
 		hashCached:           b.hashCached,
@@ -227,21 +188,26 @@ func (b *ATNConfigSet) cloneSet() *ATNConfigSet {
 		uniqueAlt:            b.uniqueAlt,
 		conflictingAlts:      b.conflictingAlts,
 	}
-	if len(b.configs) <= len(out.configsBuf) {
-		out.configs = out.configsBuf[:len(b.configs)]
+	n := len(b.configs)
+	if n <= len(out.configsBuf) {
+		out.configs = out.configsBuf[:n:n]
 	} else {
-		out.configs = make([]*ATNConfig, len(b.configs))
+		out.configs = make([]ATNConfig, n)
 	}
-	for i, cfg := range b.configs {
-		out.configs[i] = cfg.clone()
+	for i := range b.configs {
+		cfg := *b.configAt(i)
+		if cfg.contextArena != nil {
+			cfg.SetContext(cfg.contextArena.exportContext(cfg.ctxID, shared))
+		}
+		out.configs[i] = cfg
 	}
 	return out
 }
 
 func (b *ATNConfigSet) lookupIndex(target *ATNConfig) (existingIdx int, hv uint32, emptySlot int) {
 	if len(b.lookup) == 0 {
-		for i, existing := range b.configs {
-			if atnConfigLookupEqual(existing, target, b.ordered) {
+		for i := range b.configs {
+			if atnConfigLookupEqual(b.configAt(i), target, b.ordered) {
 				return i, 0, -1
 			}
 		}
@@ -256,7 +222,7 @@ func (b *ATNConfigSet) lookupIndex(target *ATNConfig) (existingIdx int, hv uint3
 			return -1, hv, int(slot)
 		}
 		if entry.hash == hv {
-			existing := b.configs[entry.idx-1]
+			existing := b.configAt(int(entry.idx - 1))
 			if atnConfigLookupEqual(existing, target, b.ordered) {
 				return int(entry.idx - 1), hv, -1
 			}
@@ -272,73 +238,65 @@ func (b *ATNConfigSet) lookupIndex(target *ATNConfig) (existingIdx int, hv uint3
 // We use (s,i,pi) as the key.
 // Updates dipsIntoOuterContext and hasSemanticContext when necessary.
 func (b *ATNConfigSet) Add(config *ATNConfig, mergeCache *JPCMap2) bool {
-	return b.addConfigPtrOrVal(config, ATNConfig{}, mergeCache)
-}
-
-// addConfigValue avoids heap-allocating an ATNConfig when its key is already
-// present in the set (merging context directly into the existing entry).
-func (b *ATNConfigSet) addConfigValue(cfg ATNConfig, mergeCache *JPCMap2) bool {
-	return b.addConfigPtrOrVal(nil, cfg, mergeCache)
-}
-
-func (b *ATNConfigSet) addConfigPtrOrVal(config *ATNConfig, val ATNConfig, mergeCache *JPCMap2) bool {
 	if b.readOnly {
 		panic("set is read-only")
 	}
+	inserted := len(b.configs)
+	b.addConfigValue(*config, mergeCache)
+	if len(b.configs) != inserted {
+		if b.aliases == nil {
+			b.aliases = make(map[int]*ATNConfig)
+		}
+		b.aliases[inserted] = config
+	}
+	return true
+}
 
-	probe := config
-	if probe == nil {
-		probe = &val
+func (b *ATNConfigSet) addConfigValue(config ATNConfig, mergeCache *JPCMap2) bool {
+	if b.readOnly {
+		panic("set is read-only")
+	}
+	if b.arena != nil && config.contextArena != b.arena {
+		config.setContextID(b.arena, config.contextID(b.arena))
 	}
 
-	if probe.semanticContext != SemanticContextNone {
+	if config.semanticContext != SemanticContextNone {
 		b.hasSemanticContext = true
 	}
-
-	if probe.reachesIntoOuterContext > 0 {
+	if config.reachesIntoOuterContext > 0 {
 		b.dipsIntoOuterContext = true
 	}
 
-	existingIdx, hv, emptySlot := b.lookupIndex(probe)
-	if existingIdx < 0 {
-		b.cachedHash = -1
-		b.hashCached = false
-		if config == nil {
-			if b.arena != nil {
-				config = b.arena.allocCopy(val)
-			} else {
-				heapCfg := val
-				config = &heapCfg
-			}
+	existingIdx, hv, emptySlot := b.lookupIndex(&config)
+	if existingIdx >= 0 {
+		existing := b.configAt(existingIdx)
+		if b.arena != nil {
+			existing.ctxID = b.arena.merge(existing.ctxID, config.ctxID, !b.fullCtx)
+		} else {
+			existing.SetContext(merge(existing.GetContext(), config.GetContext(), !b.fullCtx, mergeCache))
 		}
-		if len(b.lookup) == 0 {
-			if len(b.configs) < atnConfigInlineLookupCap {
-				b.configs = append(b.configs, config)
-				return true
-			}
-			b.configs = append(b.configs, config)
+		existing.reachesIntoOuterContext = max(existing.reachesIntoOuterContext, config.reachesIntoOuterContext)
+		existing.precedenceFilterSuppressed = existing.precedenceFilterSuppressed || config.precedenceFilterSuppressed
+		return true
+	}
+
+	b.cachedHash = -1
+	b.hashCached = false
+	oldCap := cap(b.configs)
+	b.configs = append(b.configs, config)
+	if oldCap == len(b.configsBuf) && len(b.configs) > oldCap {
+		clear(b.configsBuf[:])
+	}
+	if len(b.lookup) == 0 {
+		if len(b.configs) > atnConfigInlineLookupCap {
 			b.rebuildLookup(16)
-			return true
 		}
-		b.configs = append(b.configs, config)
+	} else {
 		b.lookup[emptySlot] = atnConfigLookupSlot{idx: int32(len(b.configs)), hash: hv}
 		if len(b.configs)*10 >= len(b.lookup)*7 {
 			b.rebuildLookup(len(b.lookup) * 2)
 		}
-		return true
 	}
-
-	existing := b.configs[existingIdx]
-	rootIsWildcard := !b.fullCtx
-	merged := merge(existing.GetContext(), probe.GetContext(), rootIsWildcard, mergeCache)
-
-	existing.SetReachesIntoOuterContext(intMax(existing.GetReachesIntoOuterContext(), probe.GetReachesIntoOuterContext()))
-
-	if probe.getPrecedenceFilterSuppressed() {
-		existing.setPrecedenceFilterSuppressed(true)
-	}
-
-	existing.SetContext(merged)
 	return true
 }
 
@@ -346,6 +304,7 @@ func (b *ATNConfigSet) finalizeReadOnly() {
 	if b.readOnly {
 		return
 	}
+	b.OptimizeConfigs(nil)
 	b.cachedHash = b.hashCodeConfigs()
 	b.hashCached = true
 	b.readOnly = true
@@ -360,7 +319,7 @@ func (b *ATNConfigSet) GetStates() *JStore[ATNState, Comparator[ATNState]] {
 	states := NewJStore[ATNState, Comparator[ATNState]](aStateEqInst, ATNStateCollection, "ATNConfigSet.GetStates()")
 
 	for i := 0; i < len(b.configs); i++ {
-		states.Put(b.configs[i].GetState())
+		states.Put(b.configAt(i).GetState())
 	}
 
 	return states
@@ -370,7 +329,7 @@ func (b *ATNConfigSet) GetPredicates() []SemanticContext {
 	predicates := make([]SemanticContext, 0)
 
 	for i := 0; i < len(b.configs); i++ {
-		c := b.configs[i].GetSemanticContext()
+		c := b.configAt(i).GetSemanticContext()
 
 		if c != SemanticContextNone {
 			predicates = append(predicates, c)
@@ -385,15 +344,27 @@ func (b *ATNConfigSet) OptimizeConfigs(interpreter *BaseATNSimulator) {
 		panic("set is read-only")
 	}
 
-	if interpreter == nil || interpreter.sharedContextCache == nil || len(b.configs) == 0 {
+	var shared *PredictionContextCache
+	if interpreter != nil {
+		shared = interpreter.sharedContextCache
+	}
+	if b.arena != nil {
+		for i := range b.configs {
+			config := &b.configs[i]
+			config.SetContext(b.arena.exportContext(config.ctxID, shared))
+		}
+		b.arena = nil
+		return
+	}
+	if shared == nil || len(b.configs) == 0 {
 		return
 	}
 
 	visited := NewVisitRecord()
 	defer visited.Release()
-	for i := 0; i < len(b.configs); i++ {
-		config := b.configs[i]
-		config.SetContext(getCachedBasePredictionContext(config.GetContext(), interpreter.sharedContextCache, visited))
+	for i := range b.configs {
+		config := b.configAt(i)
+		config.SetContext(getCachedBasePredictionContext(config.GetContext(), shared, visited))
 	}
 }
 
@@ -412,7 +383,7 @@ func (b *ATNConfigSet) Compare(bs *ATNConfigSet) bool {
 		return false
 	}
 	for i := 0; i < len(b.configs); i++ {
-		if !b.configs[i].Equals(bs.configs[i]) {
+		if !b.configAt(i).Equals(bs.configAt(i)) {
 			return false
 		}
 	}
@@ -452,8 +423,8 @@ func (b *ATNConfigSet) Hash() int {
 
 func (b *ATNConfigSet) hashCodeConfigs() int {
 	h := 1
-	for _, config := range b.configs {
-		h = 31*h + config.Hash()
+	for i := range b.configs {
+		h = 31*h + b.configAt(i).Hash()
 	}
 	return h
 }
@@ -480,6 +451,7 @@ func (b *ATNConfigSet) Clear() {
 	clear(b.configs)
 	b.configs = b.configsBuf[:0]
 	b.lookup = nil
+	b.aliases = nil
 	b.cachedHash = -1
 	b.hashCached = false
 }
@@ -488,8 +460,8 @@ func (b *ATNConfigSet) String() string {
 
 	s := "["
 
-	for i, c := range b.configs {
-		s += c.String()
+	for i := range b.configs {
+		s += b.configAt(i).String()
 
 		if i != len(b.configs)-1 {
 			s += ", "

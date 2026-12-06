@@ -148,6 +148,23 @@ func (t *TerminalNodeImpl) DetachParent() {
 	t.parentCtx = nil
 }
 
+// DetachParseState releases the parent and slims the terminal's token.
+func (t *TerminalNodeImpl) DetachParseState() {
+	t.parentCtx = nil
+	slimParseTreeToken(t.symbol)
+}
+
+// Slim releases this node's parse state while preserving its token contents.
+func (t *TerminalNodeImpl) Slim() {
+	t.DetachParseState()
+}
+
+func slimParseTreeToken(token Token) {
+	if slimmer, ok := token.(interface{ Slim() }); ok {
+		slimmer.Slim()
+	}
+}
+
 func (t *TerminalNodeImpl) GetPayload() interface{} {
 	return t.symbol
 }

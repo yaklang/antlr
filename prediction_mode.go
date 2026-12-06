@@ -184,11 +184,10 @@ func PredictionModehasSLLConflictTerminatingPrediction(mode int, configs *ATNCon
 		if configs.hasSemanticContext {
 			// dup configs, tossing out semantic predicates
 			dup := NewATNConfigSet(false)
-			for _, c := range configs.configs {
-
-				//				NewATNConfig({semanticContext:}, c)
-				c = NewATNConfig2(c, SemanticContextNone)
-				dup.Add(c, nil)
+			for i := range configs.configs {
+				c := *configs.configAt(i)
+				c.semanticContext = SemanticContextNone
+				dup.addConfigValue(c, nil)
 			}
 			configs = dup
 		}
@@ -212,9 +211,10 @@ func predictionModeHasConflictingAltSubset(configs *ATNConfigSet) bool {
 	if n <= 128 {
 		var buf [128]stateCtxAlt
 		k := 0
-		for _, c := range configs.configs {
+		for i := range configs.configs {
+			c := configs.configAt(i)
 			sn := c.state.GetStateNumber()
-			ctx := c.context
+			ctx := c.GetContext()
 			alt := c.alt
 			matched := false
 			for i := 0; i < k; i++ {
@@ -241,9 +241,10 @@ func predictionModeHasConflictingAltSubset(configs *ATNConfigSet) bool {
 	}
 	slots := make([]stateCtxAlt, capPow2)
 	mask := uint32(capPow2 - 1)
-	for _, c := range configs.configs {
+	for i := range configs.configs {
+		c := configs.configAt(i)
 		sn := c.state.GetStateNumber()
-		ctx := c.context
+		ctx := c.GetContext()
 		alt := c.alt
 		var ch int
 		if ctx != nil {
@@ -281,7 +282,8 @@ func predictionModeHasConflictingAltSubset(configs *ATNConfigSet) bool {
 //
 // The func returns true if any configuration in the supplied configs is in a [RuleStopState]
 func PredictionModehasConfigInRuleStopState(configs *ATNConfigSet) bool {
-	for _, c := range configs.configs {
+	for i := range configs.configs {
+		c := configs.configAt(i)
 		if _, ok := c.GetState().(*RuleStopState); ok {
 			return true
 		}
@@ -298,7 +300,8 @@ func PredictionModehasConfigInRuleStopState(configs *ATNConfigSet) bool {
 // [RuleStopState]
 func PredictionModeallConfigsInRuleStopStates(configs *ATNConfigSet) bool {
 
-	for _, c := range configs.configs {
+	for i := range configs.configs {
+		c := configs.configAt(i)
 		if _, ok := c.GetState().(*RuleStopState); !ok {
 			return false
 		}
@@ -550,7 +553,8 @@ func PredictionModeGetAlts(altsets []*BitSet) *BitSet {
 func PredictionModegetConflictingAltSubsets(configs *ATNConfigSet) []*BitSet {
 	configToAlts := NewJMap[*ATNConfig, *BitSet, *ATNAltConfigComparator[*ATNConfig]](atnAltCfgEqInst, AltSetCollection, "PredictionModegetConflictingAltSubsets()")
 
-	for _, c := range configs.configs {
+	for i := range configs.configs {
+		c := configs.configAt(i)
 
 		alts, ok := configToAlts.Get(c)
 		if !ok {
@@ -570,7 +574,8 @@ func PredictionModegetConflictingAltSubsets(configs *ATNConfigSet) []*BitSet {
 func PredictionModeGetStateToAltMap(configs *ATNConfigSet) *AltDict {
 	m := NewAltDict()
 
-	for _, c := range configs.configs {
+	for i := range configs.configs {
+		c := configs.configAt(i)
 		alts := m.Get(c.GetState().String())
 		if alts == nil {
 			alts = NewBitSet()
@@ -589,7 +594,8 @@ func PredictionModehasStateAssociatedWithOneAlt(configs *ATNConfigSet) bool {
 	n := 0
 	var large map[int]int
 
-	for _, c := range configs.configs {
+	for i := range configs.configs {
+		c := configs.configAt(i)
 		sn := c.GetState().GetStateNumber()
 		alt := c.GetAlt()
 		if large != nil {
@@ -659,4 +665,119 @@ func PredictionModegetSingleViableAlt(altsets []*BitSet) int {
 		}
 	}
 	return result
+}
+
+func (p *ParserATNSimulator) hasSLLConflictTerminatingPrediction(mode int, configs *ATNConfigSet) bool {
+	if PredictionModeallConfigsInRuleStopStates(configs) {
+		return true
+	}
+	if mode == PredictionModeSLL && configs.hasSemanticContext {
+		dup := p.allocTransientConfigSet(false, configs, nil)
+		for _, cfg := range configs.configs {
+			cfg.semanticContext = SemanticContextNone
+			dup.addConfigValue(cfg, nil)
+		}
+		configs = dup
+	}
+	_, _, conflict := p.altSubsetSummary(configs, false)
+	if !conflict {
+		return false
+	}
+	_, single, _ := p.altSubsetSummary(configs, true)
+	return !single
+}
+
+func (p *ParserATNSimulator) resolveToSingleViableAlt(configs *ATNConfigSet) int {
+	alt, _, _ := p.altSubsetSummary(configs, false)
+	return alt
+}
+
+// altSubsetSummary groups configs by (state, context), or just by state.
+// Returns the common minimum, and whether single-alt and multi-alt groups exist.
+func (p *ParserATNSimulator) altSubsetSummary(configs *ATNConfigSet, stateOnly bool) (int, bool, bool) {
+	var small [16]altSubsetEntry
+	if len(configs.configs) <= len(small) {
+		n := 0
+		for _, cfg := range configs.configs {
+			state, id := cfg.state.GetStateNumber(), cfg.ctxID
+			if stateOnly {
+				id = pcNilID
+			}
+			i := 0
+			for i < n && (small[i].stateNum != state || small[i].ctxID != id) {
+				i++
+			}
+			if i == n {
+				small[i] = altSubsetEntry{stateNum: state, ctxID: id, minAlt: cfg.alt}
+				n++
+			} else {
+				small[i].addAlt(cfg.alt)
+			}
+		}
+		summary := altSubsetResult{}
+		for _, entry := range small[:n] {
+			summary.add(entry)
+		}
+		return summary.alt(), summary.single, summary.multi
+	}
+
+	table := &p.altSubsetScratch
+	need := nextPowerOfTwo(2 * len(configs.configs))
+	if len(table.slots) < need {
+		table.slots = make([]altSubsetEntry, need)
+	}
+	table.gen++
+	if table.gen == 0 {
+		clear(table.slots)
+		table.gen = 1
+	}
+	table.indices = table.indices[:0]
+	mask := uint32(len(table.slots) - 1)
+	for _, cfg := range configs.configs {
+		state, id := cfg.state.GetStateNumber(), cfg.ctxID
+		if stateOnly {
+			id = pcNilID
+		}
+		for i := pcMix(uint32(state)*31+id) & mask; ; i = (i + 1) & mask {
+			entry := &table.slots[i]
+			if entry.gen != table.gen {
+				*entry = altSubsetEntry{stateNum: state, ctxID: id, minAlt: cfg.alt, gen: table.gen}
+				table.indices = append(table.indices, int(i))
+				break
+			}
+			if entry.stateNum == state && entry.ctxID == id {
+				entry.addAlt(cfg.alt)
+				break
+			}
+		}
+	}
+	summary := altSubsetResult{}
+	for _, i := range table.indices {
+		summary.add(table.slots[i])
+	}
+	return summary.alt(), summary.single, summary.multi
+}
+
+func (e *altSubsetEntry) addAlt(alt int) {
+	e.multi = e.multi || alt != e.minAlt
+	e.minAlt = min(e.minAlt, alt)
+}
+
+type altSubsetResult struct {
+	minAlt                  int
+	disagree, single, multi bool
+}
+
+func (r *altSubsetResult) add(e altSubsetEntry) {
+	r.disagree = r.disagree || (r.minAlt != ATNInvalidAltNumber && r.minAlt != e.minAlt)
+	r.minAlt = e.minAlt
+	r.single = r.single || !e.multi
+	r.multi = r.multi || e.multi
+}
+
+func (r altSubsetResult) alt() int {
+	if r.disagree {
+		return ATNInvalidAltNumber
+	}
+	return r.minAlt
 }

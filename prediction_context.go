@@ -95,7 +95,11 @@ func NewArrayPredictionContext(parents []*PredictionContext, returnStates []int)
 	// returnState == {@link //EmptyReturnState}.
 	hash := murmurInit(1)
 	for _, parent := range parents {
-		hash = murmurUpdate(hash, parent.Hash())
+		var parentHash int
+		if parent != nil {
+			parentHash = parent.Hash()
+		}
+		hash = murmurUpdate(hash, parentHash)
 	}
 	for _, returnState := range returnStates {
 		hash = murmurUpdate(hash, returnState)
@@ -335,8 +339,12 @@ func (p *PredictionContext) Type() int {
 }
 
 func calculateHash(parent *PredictionContext, returnState int) int {
+	return calculateSingletonHash(parent.Hash(), returnState)
+}
+
+func calculateSingletonHash(parentHash, returnState int) int {
 	h := murmurInit(1)
-	h = murmurUpdate(h, parent.Hash())
+	h = murmurUpdate(h, parentHash)
 	h = murmurUpdate(h, returnState)
 	return murmurFinish(h, 2)
 }

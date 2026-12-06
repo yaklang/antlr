@@ -6,6 +6,8 @@ package antlr
 
 import "sync/atomic"
 
+var nextDFARevision atomic.Uint64
+
 // DFA represents the Deterministic Finite Automaton used by the recognizer, including all the states it can
 // reach and the transitions between them.
 type DFA struct {
@@ -20,7 +22,9 @@ type DFA struct {
 	// amd C#, whereby if the hashcode is the same for two objects, then Equals() is called against them
 	// to see if they really are the same object. Hence, we have our own map storage.
 	//
-	states *JStore[*DFAState, *ObjEqComparator[*DFAState]]
+	states   *JStore[*DFAState, *ObjEqComparator[*DFAState]]
+	statesMu RWMutex
+	revision atomic.Uint64
 
 	numstates int
 
@@ -37,6 +41,7 @@ func NewDFA(atnStartState DecisionState, decision int) *DFA {
 		decision:      decision,
 		states:        nil, // Lazy initialize
 	}
+	dfa.revision.Store(nextDFARevision.Add(1))
 	if s, ok := atnStartState.(*StarLoopEntryState); ok && s.precedenceRuleDecision {
 		dfa.precedenceDfa.Store(true)
 		s0 := NewDFAState(-1, NewATNConfigSet(false))
@@ -92,7 +97,10 @@ func (d *DFA) getPrecedenceDfa() bool {
 // store the start states for individual precedence values if precedenceDfa is
 // true or nil otherwise, and d.precedenceDfa is updated.
 func (d *DFA) setPrecedenceDfa(precedenceDfa bool) {
+	d.statesMu.Lock()
+	defer d.statesMu.Unlock()
 	if d.getPrecedenceDfa() != precedenceDfa {
+		d.revision.Store(nextDFARevision.Add(1))
 		d.states = nil // Lazy initialize
 		d.numstates = 0
 
@@ -113,6 +121,8 @@ func (d *DFA) setPrecedenceDfa(precedenceDfa bool) {
 // Len returns the number of states in d. We use this instead of accessing states directly so that we can implement lazy
 // instantiation of the states JMap.
 func (d *DFA) Len() int {
+	d.statesMu.RLock()
+	defer d.statesMu.RUnlock()
 	if d.states == nil {
 		return 0
 	}
@@ -122,6 +132,8 @@ func (d *DFA) Len() int {
 // Get returns a state that matches s if it is present in the DFA state set. We defer to this
 // function instead of accessing states directly so that we can implement lazy instantiation of the states JMap.
 func (d *DFA) Get(s *DFAState) (*DFAState, bool) {
+	d.statesMu.RLock()
+	defer d.statesMu.RUnlock()
 	if d.states == nil {
 		return nil, false
 	}
@@ -129,10 +141,34 @@ func (d *DFA) Get(s *DFAState) (*DFAState, bool) {
 }
 
 func (d *DFA) Put(s *DFAState) (*DFAState, bool) {
+	d.statesMu.Lock()
+	defer d.statesMu.Unlock()
 	if d.states == nil {
 		d.states = NewJStore[*DFAState, *ObjEqComparator[*DFAState]](dfaStateEqInst, DFAStateCollection, "DFA via DFA.Put")
 	}
 	return d.states.Put(s)
+}
+
+func (d *DFA) findParserState(configs *ATNConfigSet, alt int, conflict bool) *DFAState {
+	d.statesMu.RLock()
+	defer d.statesMu.RUnlock()
+	if d.states == nil {
+		return nil
+	}
+	// The conflict alts, when present, are the union of the configurations'
+	// alts and are implied by Compare. There is no need to allocate a BitSet
+	// or a candidate DFAState to find the existing state.
+	for _, state := range d.states.store[hashDFAConfigs(configs.Hash())] {
+		candidate := state.configs
+		if candidate.uniqueAlt == alt && (candidate.conflictingAlts != nil) == conflict &&
+			candidate.fullCtx == configs.fullCtx &&
+			candidate.hasSemanticContext == configs.hasSemanticContext &&
+			candidate.dipsIntoOuterContext == configs.dipsIntoOuterContext &&
+			configs.Compare(candidate) {
+			return state
+		}
+	}
+	return nil
 }
 
 func (d *DFA) getS0() *DFAState {
@@ -145,6 +181,8 @@ func (d *DFA) setS0(s *DFAState) {
 
 // sortedStates returns the states in d sorted by their state number, or an empty set if d.states is nil.
 func (d *DFA) sortedStates() []*DFAState {
+	d.statesMu.RLock()
+	defer d.statesMu.RUnlock()
 	if d.states == nil {
 		return []*DFAState{}
 	}
@@ -174,6 +212,9 @@ func (d *DFA) ToLexerString() string {
 // Clear drops cached states and resets the start state while preserving
 // decision metadata and precedence configuration.
 func (d *DFA) Clear() {
+	d.statesMu.Lock()
+	defer d.statesMu.Unlock()
+	d.revision.Store(nextDFARevision.Add(1))
 	d.states = nil
 	d.numstates = 0
 	if d.getPrecedenceDfa() {
