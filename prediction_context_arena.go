@@ -41,6 +41,24 @@ type pcExportedContext struct {
 	revision uint64
 }
 
+// trimForPool keeps the buffers used by small parses. The active parser can
+// still reuse larger buffers across its arena generations.
+func (a *pcArena) trimForPool() {
+	a.singletons = resetArenaSlice(a.singletons, 8192)
+	a.arrays = resetArenaSlice(a.arrays, 4096)
+	a.arrayParents = resetArenaSlice(a.arrayParents, 16384)
+	a.arrayStates = resetArenaSlice(a.arrayStates, 16384)
+	if len(a.slots) > 16384 {
+		a.slots = nil
+	}
+	if len(a.merges.slots) > 16384 {
+		a.merges.slots = nil
+	}
+	// Map bucket capacity can stay large even after a generation reset.
+	a.imports = nil
+	a.exports = nil
+}
+
 // reset invalidates every context ID and reports whether the generation wrapped.
 func (a *pcArena) reset() bool {
 	a.gen++

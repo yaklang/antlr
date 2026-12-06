@@ -248,14 +248,12 @@ func (p *ParserATNSimulator) releaseScratch() {
 		clear(s.closureBusy.slots)
 		s.closureBusy.used = 0
 	}
-	if len(s.altSubsetScratch.slots) > 32768 {
+	if len(s.altSubsetScratch.slots) > 4096 {
 		s.altSubsetScratch = altSubsetTable{}
 	}
-	s.altSubsetScratch.indices = resetArenaSlice(s.altSubsetScratch.indices, 16384)
-	if len(s.precedenceContexts) > 16384 {
-		s.precedenceContexts = nil
-	}
-	clear(s.precedenceContexts)
+	s.altSubsetScratch.indices = resetArenaSlice(s.altSubsetScratch.indices, 4096)
+	s.precedenceContexts = nil
+	s.pcArena.trimForPool()
 	p.resetContextArena()
 	p.scratch = nil
 	parserSimScratchPool.Put(s)

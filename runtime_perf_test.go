@@ -682,3 +682,35 @@ func TestParseTreeSlimPreservesTextAndSpans(t *testing.T) {
 		t.Fatal("slimming changed tree text or spans, or retained parse state")
 	}
 }
+
+func TestDetachCachesTrimsParserScratch(t *testing.T) {
+	simulator := NewParserATNSimulator(nil, nil, nil, nil)
+	scratch := &parserSimScratch{
+		closureBusy:      closureBusyTable{slots: make([]closureBusyEntry, 8192)},
+		altSubsetScratch: altSubsetTable{slots: make([]altSubsetEntry, 8192)},
+		pcArena: pcArena{
+			singletons:   make([]pcSingletonNode, 16384),
+			arrays:       make([]pcArrayNode, 4096),
+			arrayParents: make([]pcID, 32768),
+			arrayStates:  make([]int32, 32768),
+			slots:        make([]pcID, 32768),
+		},
+	}
+	scratch.pcArena.merges.slots = make([]pcMergeEntry, 32768)
+	simulator.scratch = scratch
+	simulator.resetContextArena()
+	if cap(scratch.pcArena.singletons) != 16384 || len(scratch.pcArena.merges.slots) != 32768 {
+		t.Fatal("active parses should retain large arena buffers across resets")
+	}
+	simulator.DetachCaches()
+	if simulator.scratch != nil {
+		t.Fatal("detached simulator still owns scratch")
+	}
+	if cap(scratch.pcArena.arrays) != 4096 ||
+		cap(scratch.pcArena.singletons) != 0 || cap(scratch.pcArena.arrayParents) != 0 ||
+		cap(scratch.pcArena.arrayStates) != 0 || len(scratch.pcArena.slots) != 0 ||
+		len(scratch.pcArena.merges.slots) != 0 || len(scratch.closureBusy.slots) != 0 ||
+		len(scratch.altSubsetScratch.slots) != 0 {
+		t.Fatal("detached scratch did not retain only the compact buffers")
+	}
+}
