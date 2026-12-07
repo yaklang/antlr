@@ -31,24 +31,7 @@ func (span *dfaParserConfigSpan) configs() []simConfig {
 }
 
 func (s *dfaConfigStore) append(span *dfaParserConfigSpan, configs []simConfig, arena *pcArena, cache *PredictionContextCache) {
-	var page []simConfig
-	if s.pages.capacity != 0 {
-		page = s.pages.page(s.page)
-		if len(configs) > len(page)-s.used {
-			s.page++
-			page = nil
-		}
-	}
-	if page == nil {
-		// A decision that sees only a few inputs needs very little room.
-		size := max(len(configs), 32<<min(int(s.page), 5))
-		page = s.pages.ensurePage(s.page, size)
-		s.used = 0
-	}
-	end := s.used + len(configs)
-	out := page[s.used:end]
-	span.store, span.page, span.offset, span.length = s, s.page, uint32(s.used), uint32(len(configs))
-	s.used = end
+	out := s.reserve(span, len(configs))
 	if cache != nil {
 		span.contexts = cache.scalarStore()
 	} else {
@@ -63,6 +46,28 @@ func (s *dfaConfigStore) append(span *dfaParserConfigSpan, configs []simConfig, 
 		out[i] = config
 	}
 	span.contexts.mu.Unlock()
+}
+
+func (s *dfaConfigStore) reserve(span *dfaParserConfigSpan, count int) []simConfig {
+	var page []simConfig
+	if s.pages.capacity != 0 {
+		page = s.pages.page(s.page)
+		if count > len(page)-s.used {
+			s.page++
+			page = nil
+		}
+	}
+	if page == nil {
+		// A decision that sees only a few inputs needs very little room.
+		size := max(count, 32<<min(int(s.page), 5))
+		page = s.pages.ensurePage(s.page, size)
+		s.used = 0
+	}
+	end := s.used + count
+	out := page[s.used:end]
+	span.store, span.page, span.offset, span.length = s, s.page, uint32(s.used), uint32(count)
+	s.used = end
+	return out
 }
 
 func (s *simConfigSet) dfaFlags() uint8 {
@@ -109,6 +114,11 @@ func (d *DFAState) configSet() *ATNConfigSet {
 	}
 	if d.lexerConfigs != nil {
 		return d.lexerConfigs.materialize(d.configHash)
+	}
+	if d.seedAcceptCount != 0 {
+		return &ATNConfigSet{cachedHash: d.configHash, hashCached: true, readOnly: true,
+			uniqueAlt: d.prediction, fullCtx: d.parserConfigs.flags&dfaFullContext != 0,
+			dipsIntoOuterContext: d.parserConfigs.flags&dfaDipsOuter != 0}
 	}
 	return nil
 }
@@ -173,6 +183,12 @@ func (d *DFA) findParserState(configs *simConfigSet, arena *pcArena, atn *ATN, h
 	flags := configs.dfaFlags()
 	return d.cachedState(hashDFAConfigs(hash), func(state *DFAState) bool {
 		span := &state.parserConfigs
+		if state.seedAcceptCount != 0 {
+			// Any matching unique-alt leaf is safe to reuse. Its prediction
+			// returns immediately, so its configs cannot affect later edges.
+			return !conflict && flags&dfaHasSemantics == 0 && span.flags == flags &&
+				state.prediction == alt && int(state.seedAcceptCount) == len(configs.configs)
+		}
 		if span.store == nil || span.store.atn != atn || int(span.uniqueAlt) != alt || (span.conflictingAlts != nil) != conflict ||
 			span.flags != flags || int(span.length) != len(configs.configs) {
 			return false

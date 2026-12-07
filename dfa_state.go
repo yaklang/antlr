@@ -71,6 +71,8 @@ type DFAState struct {
 	edges atomic.Pointer[dfaEdgeTable]
 
 	isAcceptState bool
+	// Seeded accept leaves retain the count to reproduce GetAltSet without configs.
+	seedAcceptCount uint32
 
 	// prediction is the 'ttype' we match or alt we predict if the state is 'accept'.
 	// Set to ATN.INVALID_ALT_NUMBER when predicates != nil or
@@ -111,6 +113,13 @@ func NewDFAState(stateNumber int, configs *ATNConfigSet) *DFAState {
 // GetAltSet gets the set of all alts mentioned by all ATN configurations in d.
 func (d *DFAState) GetAltSet() []int {
 	var alts []int
+	if d.seedAcceptCount != 0 {
+		alts = make([]int, d.seedAcceptCount)
+		for i := range alts {
+			alts[i] = d.prediction
+		}
+		return alts
+	}
 
 	if span := d.parserConfigs; span.store != nil {
 		if span.length == 0 {
@@ -339,5 +348,10 @@ func (d *DFAState) Equals(o Collectable[*DFAState]) bool {
 		return true
 	}
 
-	return d.configSet().Equals(o.(*DFAState).configSet())
+	other := o.(*DFAState)
+	if d.seedAcceptCount != 0 || other.seedAcceptCount != 0 {
+		// Elided configurations cannot establish exact public config equality.
+		return false
+	}
+	return d.configSet().Equals(other.configSet())
 }
