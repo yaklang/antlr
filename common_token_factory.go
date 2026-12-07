@@ -69,12 +69,10 @@ type ArenaTokenFactory struct {
 	copyText bool
 }
 
-// NewArenaTokenFactory returns a slab-backed TokenFactory. When slabSize <= 0,
-// a default initial slab capacity of 512 tokens is used.
+// NewArenaTokenFactory returns a slab-backed TokenFactory. The first slab is
+// sized from the input when available, up to slabSize if it is positive.
+// Without an input size or a positive slabSize, it starts with 512 slots.
 func NewArenaTokenFactory(slabSize int) *ArenaTokenFactory {
-	if slabSize <= 0 {
-		slabSize = 512
-	}
 	return &ArenaTokenFactory{
 		slabSize: slabSize,
 	}
@@ -121,7 +119,7 @@ func (a *ArenaTokenFactory) Reset() {
 	a.offset = 0
 }
 
-func (a *ArenaTokenFactory) alloc() *CommonToken {
+func (a *ArenaTokenFactory) alloc(source *TokenSourceCharStreamPair, start int) *CommonToken {
 	if a.slabIdx < len(a.slabs) {
 		slab := a.slabs[a.slabIdx]
 		if a.offset < len(slab) {
@@ -138,18 +136,33 @@ func (a *ArenaTokenFactory) alloc() *CommonToken {
 			return t
 		}
 	}
-	nextCap := a.slabSize
-	if nextCap <= 0 {
-		nextCap = 512
+	inputSize := -1
+	if source != nil {
+		input := source.charStream
+		if input == nil && source.tokenSource != nil {
+			input = source.tokenSource.GetInputStream()
+		}
+		if input != nil {
+			inputSize = input.Size()
+		}
 	}
+	var nextCap int
 	if n := len(a.slabs); n > 0 {
-		prev := len(a.slabs[n-1]) * 2
-		if prev > 4096 {
-			prev = 4096
+		prev := len(a.slabs[n-1])
+		// A live token pins its entire slab, so bound partially filled tails.
+		nextCap = max(prev, min(prev, 256)*2)
+		if start >= 0 && start <= inputSize {
+			nextCap = min(nextCap, max(16, (inputSize-start)/3+1))
 		}
-		if prev > nextCap {
-			nextCap = prev
+	} else if inputSize >= 0 {
+		nextCap = min(max(inputSize/4, 32), 2048)
+		if a.slabSize > 0 {
+			nextCap = min(nextCap, a.slabSize)
 		}
+	} else if a.slabSize > 0 {
+		nextCap = a.slabSize
+	} else {
+		nextCap = 512
 	}
 	slab := make([]CommonToken, nextCap)
 	a.slabs = append(a.slabs, slab)
@@ -159,7 +172,7 @@ func (a *ArenaTokenFactory) alloc() *CommonToken {
 }
 
 func (a *ArenaTokenFactory) Create(source *TokenSourceCharStreamPair, ttype int, text string, channel, start, stop, line, column int) Token {
-	t := a.alloc()
+	t := a.alloc(source, start)
 	t.source = source
 	t.tokenType = ttype
 	t.channel = channel

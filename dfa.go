@@ -4,7 +4,13 @@
 
 package antlr
 
-import "sync/atomic"
+import (
+	"sort"
+	"sync/atomic"
+	"unsafe"
+)
+
+var nextDFARevision atomic.Uint64
 
 // DFA represents the Deterministic Finite Automaton used by the recognizer, including all the states it can
 // reach and the transitions between them.
@@ -14,15 +20,16 @@ type DFA struct {
 
 	decision int
 
-	// states is all the DFA states. Use Map to get the old state back; Set can only
-	// indicate whether it is there. Go maps implement key hash collisions and so on and are very
-	// good, but the DFAState is an object and can't be used directly as the key as it can in say Java
-	// amd C#, whereby if the hashcode is the same for two objects, then Equals() is called against them
-	// to see if they really are the same object. Hence, we have our own map storage.
-	//
-	states *JStore[*DFAState, *ObjEqComparator[*DFAState]]
+	// Public Put also accepts caller-owned configurations, which use the
+	// legacy config equality. Simulator states use the scalar table below.
+	states   *JStore[*DFAState, *ObjEqComparator[*DFAState]]
+	statesMu RWMutex
+	revision atomic.Uint64
 
-	numstates int
+	scalarStates  []*DFAState
+	scalarCount   int
+	parserStorage *dfaConfigStore
+	lexerContexts *pcStore
 
 	s0 atomic.Pointer[DFAState]
 
@@ -37,6 +44,7 @@ func NewDFA(atnStartState DecisionState, decision int) *DFA {
 		decision:      decision,
 		states:        nil, // Lazy initialize
 	}
+	dfa.revision.Store(nextDFARevision.Add(1))
 	if s, ok := atnStartState.(*StarLoopEntryState); ok && s.precedenceRuleDecision {
 		dfa.precedenceDfa.Store(true)
 		s0 := NewDFAState(-1, NewATNConfigSet(false))
@@ -92,9 +100,15 @@ func (d *DFA) getPrecedenceDfa() bool {
 // store the start states for individual precedence values if precedenceDfa is
 // true or nil otherwise, and d.precedenceDfa is updated.
 func (d *DFA) setPrecedenceDfa(precedenceDfa bool) {
+	d.statesMu.Lock()
+	defer d.statesMu.Unlock()
 	if d.getPrecedenceDfa() != precedenceDfa {
+		d.revision.Store(nextDFARevision.Add(1))
 		d.states = nil // Lazy initialize
-		d.numstates = 0
+		d.scalarStates = nil
+		d.scalarCount = 0
+		d.parserStorage = nil
+		d.lexerContexts = nil
 
 		if precedenceDfa {
 			precedenceState := NewDFAState(-1, NewATNConfigSet(false))
@@ -110,18 +124,88 @@ func (d *DFA) setPrecedenceDfa(precedenceDfa bool) {
 	}
 }
 
-// Len returns the number of states in d. We use this instead of accessing states directly so that we can implement lazy
-// instantiation of the states JMap.
+// Len returns the number of states in d.
 func (d *DFA) Len() int {
-	if d.states == nil {
-		return 0
-	}
-	return d.states.Len()
+	d.statesMu.RLock()
+	defer d.statesMu.RUnlock()
+	return d.stateCount()
 }
 
-// Get returns a state that matches s if it is present in the DFA state set. We defer to this
-// function instead of accessing states directly so that we can implement lazy instantiation of the states JMap.
+func (d *DFA) stateCount() int {
+	if d.states == nil {
+		return d.scalarCount
+	}
+	return d.scalarCount + d.states.Len()
+}
+
+// ApproxBytes estimates the retained DFA storage, excluding the shared ATN
+// and prediction contexts. Edge sizes are sampled from their atomic snapshots.
+func (d *DFA) ApproxBytes() int64 {
+	if d == nil {
+		return 0
+	}
+	d.statesMu.RLock()
+	defer d.statesMu.RUnlock()
+	bytes := int64(unsafe.Sizeof(*d))
+	if s0 := d.getS0(); s0 != nil && (d.getPrecedenceDfa() || d.stateCount() == 0) {
+		bytes += s0.approxBytes()
+	}
+	if d.states != nil {
+		bytes += int64(unsafe.Sizeof(*d.states))
+		for _, bucket := range d.states.store {
+			// Approximate the hash map's key, value, and bucket overhead.
+			bytes += int64(unsafe.Sizeof(int(0)) + unsafe.Sizeof(bucket) + 8)
+			bytes += int64(cap(bucket)) * int64(unsafe.Sizeof((*DFAState)(nil)))
+			for _, state := range bucket {
+				bytes += state.approxBytes()
+			}
+		}
+	}
+	bytes += int64(cap(d.scalarStates)) * int64(unsafe.Sizeof((*DFAState)(nil)))
+	if store := d.parserStorage; store != nil {
+		bytes += int64(unsafe.Sizeof(*store)) + store.pages.approxBytes()
+	}
+	for _, state := range d.scalarStates {
+		if state != nil {
+			bytes += state.approxBytes()
+		}
+	}
+	return bytes
+}
+
+func (d *DFAState) approxBytes() int64 {
+	bytes := int64(unsafe.Sizeof(*d))
+	if edges := d.edges.Load(); edges != nil {
+		bytes += int64(unsafe.Sizeof(*edges)) +
+			int64(cap(edges.compact))*int64(unsafe.Sizeof(dfaCompactEdge{})) +
+			int64(cap(edges.slots))*int64(unsafe.Sizeof(atomic.Pointer[DFAState]{}))
+	}
+	if configs := d.configs; configs != nil {
+		bytes += int64(unsafe.Sizeof(*configs))
+		if unsafe.SliceData(configs.configs) != &configs.configsBuf[0] {
+			bytes += int64(cap(configs.configs)) * int64(unsafe.Sizeof(ATNConfig{}))
+		}
+	}
+	if alts := d.conflictingAlts(); alts != nil {
+		bytes += int64(unsafe.Sizeof(*alts)) + int64(cap(alts.overflow))*int64(unsafe.Sizeof(uint64(0)))
+	}
+	if span := d.lexerConfigs; span != nil {
+		bytes += int64(unsafe.Sizeof(*span)) + int64(cap(span.configs))*int64(unsafe.Sizeof(lexerSimConfig{}))
+	}
+	bytes += int64(cap(d.predicates))*int64(unsafe.Sizeof((*PredPrediction)(nil))) +
+		int64(len(d.predicates))*int64(unsafe.Sizeof(PredPrediction{}))
+	return bytes
+}
+
+// Get returns a state that matches s if it is present in the DFA state set.
 func (d *DFA) Get(s *DFAState) (*DFAState, bool) {
+	d.statesMu.RLock()
+	defer d.statesMu.RUnlock()
+	if d.scalarCount != 0 {
+		if existing := d.cachedState(s.Hash(), func(state *DFAState) bool { return s.Equals(state) }); existing != nil {
+			return existing, true
+		}
+	}
 	if d.states == nil {
 		return nil, false
 	}
@@ -129,6 +213,13 @@ func (d *DFA) Get(s *DFAState) (*DFAState, bool) {
 }
 
 func (d *DFA) Put(s *DFAState) (*DFAState, bool) {
+	d.statesMu.Lock()
+	defer d.statesMu.Unlock()
+	if d.scalarCount != 0 {
+		if existing := d.cachedState(s.Hash(), func(state *DFAState) bool { return s.Equals(state) }); existing != nil {
+			return existing, true
+		}
+	}
 	if d.states == nil {
 		d.states = NewJStore[*DFAState, *ObjEqComparator[*DFAState]](dfaStateEqInst, DFAStateCollection, "DFA via DFA.Put")
 	}
@@ -143,13 +234,23 @@ func (d *DFA) setS0(s *DFAState) {
 	d.s0.Store(s)
 }
 
-// sortedStates returns the states in d sorted by their state number, or an empty set if d.states is nil.
+// sortedStates returns the states in d sorted by their state number.
 func (d *DFA) sortedStates() []*DFAState {
-	if d.states == nil {
-		return []*DFAState{}
+	d.statesMu.RLock()
+	defer d.statesMu.RUnlock()
+	vs := make([]*DFAState, 0, d.stateCount())
+	if d.states != nil {
+		for _, bucket := range d.states.store {
+			vs = append(vs, bucket...)
+		}
 	}
-	vs := d.states.SortedSlice(func(i, j *DFAState) bool {
-		return i.stateNumber < j.stateNumber
+	for _, state := range d.scalarStates {
+		if state != nil {
+			vs = append(vs, state)
+		}
+	}
+	sort.Slice(vs, func(i, j int) bool {
+		return vs[i].stateNumber < vs[j].stateNumber
 	})
 
 	return vs
@@ -174,8 +275,14 @@ func (d *DFA) ToLexerString() string {
 // Clear drops cached states and resets the start state while preserving
 // decision metadata and precedence configuration.
 func (d *DFA) Clear() {
+	d.statesMu.Lock()
+	defer d.statesMu.Unlock()
+	d.revision.Store(nextDFARevision.Add(1))
 	d.states = nil
-	d.numstates = 0
+	d.scalarStates = nil
+	d.scalarCount = 0
+	d.parserStorage = nil
+	d.lexerContexts = nil
 	if d.getPrecedenceDfa() {
 		precedenceState := NewDFAState(-1, NewATNConfigSet(false))
 		precedenceState.initEdges(0)

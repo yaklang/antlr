@@ -101,10 +101,5 @@ func (d *DiagnosticErrorListener) getConflictingAlts(ReportedAlts *BitSet, set *
 	if ReportedAlts != nil {
 		return ReportedAlts
 	}
-	result := NewBitSet()
-	for _, c := range set.configs {
-		result.add(c.GetAlt())
-	}
-
-	return result
+	return set.Alts()
 }

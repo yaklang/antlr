@@ -21,6 +21,24 @@ type ErrorListener interface {
 	ReportContextSensitivity(recognizer Parser, dfa *DFA, startIndex, stopIndex, prediction int, configs *ATNConfigSet)
 }
 
+// PredictionReportIgnorer may be implemented by an ErrorListener whose
+// ReportAmbiguity, ReportAttemptingFullContext, and ReportContextSensitivity
+// methods are no-ops. Returning true allows prediction to skip those reports.
+type PredictionReportIgnorer interface {
+	IgnoresPredictionReports() bool
+}
+
+func ignoresPredictionReports(listener ErrorListener) bool {
+	switch l := listener.(type) {
+	case nil, *DefaultErrorListener, *ConsoleErrorListener:
+		return true
+	case PredictionReportIgnorer:
+		return l.IgnoresPredictionReports()
+	default:
+		return false
+	}
+}
+
 type DefaultErrorListener struct {
 }
 
@@ -75,26 +93,44 @@ func NewProxyErrorListener(delegates []ErrorListener) *ProxyErrorListener {
 	return l
 }
 
+// IgnoresPredictionReports reports whether all delegates ignore prediction reports.
+func (p *ProxyErrorListener) IgnoresPredictionReports() bool {
+	for _, delegate := range p.delegates {
+		if !ignoresPredictionReports(delegate) {
+			return false
+		}
+	}
+	return true
+}
+
 func (p *ProxyErrorListener) SyntaxError(recognizer Recognizer, offendingSymbol interface{}, line, column int, msg string, e RecognitionException) {
 	for _, d := range p.delegates {
-		d.SyntaxError(recognizer, offendingSymbol, line, column, msg, e)
+		if d != nil {
+			d.SyntaxError(recognizer, offendingSymbol, line, column, msg, e)
+		}
 	}
 }
 
 func (p *ProxyErrorListener) ReportAmbiguity(recognizer Parser, dfa *DFA, startIndex, stopIndex int, exact bool, ambigAlts *BitSet, configs *ATNConfigSet) {
 	for _, d := range p.delegates {
-		d.ReportAmbiguity(recognizer, dfa, startIndex, stopIndex, exact, ambigAlts, configs)
+		if d != nil {
+			d.ReportAmbiguity(recognizer, dfa, startIndex, stopIndex, exact, ambigAlts, configs)
+		}
 	}
 }
 
 func (p *ProxyErrorListener) ReportAttemptingFullContext(recognizer Parser, dfa *DFA, startIndex, stopIndex int, conflictingAlts *BitSet, configs *ATNConfigSet) {
 	for _, d := range p.delegates {
-		d.ReportAttemptingFullContext(recognizer, dfa, startIndex, stopIndex, conflictingAlts, configs)
+		if d != nil {
+			d.ReportAttemptingFullContext(recognizer, dfa, startIndex, stopIndex, conflictingAlts, configs)
+		}
 	}
 }
 
 func (p *ProxyErrorListener) ReportContextSensitivity(recognizer Parser, dfa *DFA, startIndex, stopIndex, prediction int, configs *ATNConfigSet) {
 	for _, d := range p.delegates {
-		d.ReportContextSensitivity(recognizer, dfa, startIndex, stopIndex, prediction, configs)
+		if d != nil {
+			d.ReportContextSensitivity(recognizer, dfa, startIndex, stopIndex, prediction, configs)
+		}
 	}
 }

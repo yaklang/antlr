@@ -23,12 +23,14 @@ type ATNConfig struct {
 	state                          ATNState
 	semanticContext                SemanticContext
 	context                        *PredictionContext
+	contextArena                   *pcArena
 	lexerActionExecutor            *LexerActionExecutor
 	alt                            int
 	reachesIntoOuterContext        int
 	cType                          uint8 // lexerConfig or parserConfig
 	precedenceFilterSuppressed     bool
 	passedThroughNonGreedyDecision bool
+	ctxID                          pcID
 }
 
 // NewATNConfig6 creates a new ATNConfig instance given a state, alt and context only
@@ -85,6 +87,7 @@ func (a *ATNConfig) InitATNConfig(c *ATNConfig, state ATNState, alt int, context
 	a.state = state
 	a.alt = alt
 	a.context = context
+	a.contextArena = nil
 	a.semanticContext = semanticContext
 	a.reachesIntoOuterContext = c.GetReachesIntoOuterContext()
 	a.precedenceFilterSuppressed = c.getPrecedenceFilterSuppressed()
@@ -96,14 +99,6 @@ func (a *ATNConfig) getPrecedenceFilterSuppressed() bool {
 
 func (a *ATNConfig) setPrecedenceFilterSuppressed(v bool) {
 	a.precedenceFilterSuppressed = v
-}
-
-func (a *ATNConfig) clone() *ATNConfig {
-	if a == nil {
-		return nil
-	}
-	c := *a
-	return &c
 }
 
 // GetState returns the ATN state associated with this configuration
@@ -119,11 +114,47 @@ func (a *ATNConfig) GetAlt() int {
 // SetContext sets the rule invocation stack associated with this configuration
 func (a *ATNConfig) SetContext(v *PredictionContext) {
 	a.context = v
+	a.contextArena = nil
+	a.ctxID = pcEmptyID
 }
 
 // GetContext returns the rule invocation stack associated with this configuration
 func (a *ATNConfig) GetContext() *PredictionContext {
+	if a.contextArena != nil {
+		return a.contextArena.exportContext(a.ctxID, nil)
+	}
 	return a.context
+}
+
+func (a *ATNConfig) setContextID(arena *pcArena, id pcID) {
+	a.context, a.contextArena, a.ctxID = nil, arena, id
+}
+
+func (a *ATNConfig) contextID(arena *pcArena) pcID {
+	if a.contextArena == arena {
+		return a.ctxID
+	}
+	return arena.importContext(a.GetContext())
+}
+
+func (a *ATNConfig) contextEquals(b *ATNConfig) bool {
+	if a.contextArena != nil {
+		if b.contextArena == a.contextArena {
+			return a.ctxID == b.ctxID
+		}
+		return a.contextArena.matches(a.ctxID, b.GetContext())
+	}
+	if b.contextArena != nil {
+		return b.contextArena.matches(b.ctxID, a.context)
+	}
+	return a.context == b.context || a.context.Equals(b.context)
+}
+
+func (a *ATNConfig) hasEmptyPath() bool {
+	if a.contextArena != nil {
+		return a.contextArena.hasEmptyPath(a.ctxID)
+	}
+	return a.context.hasEmptyPath()
 }
 
 // GetSemanticContext returns the semantic context associated with this configuration
@@ -174,14 +205,6 @@ func (a *ATNConfig) PEquals(o Collectable[*ATNConfig]) bool {
 		return false
 	}
 
-	var equal bool
-
-	if a.context == nil {
-		equal = other.context == nil
-	} else {
-		equal = a.context.Equals(other.context)
-	}
-
 	var (
 		nums = a.state.GetStateNumber() == other.state.GetStateNumber()
 		alts = a.alt == other.alt
@@ -189,7 +212,7 @@ func (a *ATNConfig) PEquals(o Collectable[*ATNConfig]) bool {
 		sups = a.precedenceFilterSuppressed == other.precedenceFilterSuppressed
 	)
 
-	return nums && alts && cons && sups && equal
+	return nums && alts && cons && sups && a.contextEquals(other)
 }
 
 // Hash is the default hash function for a parser ATNConfig, when no specialist hash function
@@ -208,25 +231,30 @@ func (a *ATNConfig) Hash() int {
 // PHash is the default hash function for a parser ATNConfig, when no specialist hash function
 // is required for a collection
 func (a *ATNConfig) PHash() int {
-	var c int
-	if a.context != nil {
-		c = a.context.Hash()
-	}
-
 	h := murmurInit(7)
 	h = murmurUpdate(h, a.state.GetStateNumber())
 	h = murmurUpdate(h, a.alt)
-	h = murmurUpdate(h, c)
+	h = murmurUpdate(h, a.contextHash())
 	h = murmurUpdate(h, a.semanticContext.Hash())
 	return murmurFinish(h, 4)
+}
+
+func (a *ATNConfig) contextHash() int {
+	if a.contextArena != nil {
+		return a.contextArena.hash(a.ctxID)
+	}
+	if a.context != nil {
+		return a.context.Hash()
+	}
+	return 0
 }
 
 // String returns a string representation of the ATNConfig, usually used for debugging purposes
 func (a *ATNConfig) String() string {
 	var s1, s2, s3 string
 
-	if a.context != nil {
-		s1 = ",[" + fmt.Sprint(a.context) + "]"
+	if ctx := a.GetContext(); ctx != nil {
+		s1 = ",[" + fmt.Sprint(ctx) + "]"
 	}
 
 	if a.semanticContext != SemanticContextNone {

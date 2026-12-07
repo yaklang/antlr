@@ -391,7 +391,7 @@ func (d *DefaultErrorStrategy) SingleTokenInsertion(recognizer Parser) bool {
 	// is free to conjure up and insert the missing token
 	atn := recognizer.GetInterpreter().atn
 	currentState := atn.states[recognizer.GetState()]
-	next := currentState.GetTransitions()[0].getTarget()
+	next := atnTransitions(currentState)[0].getTarget()
 	expectingAtLL2 := atn.NextTokens(next, recognizer.GetParserRuleContext())
 	if expectingAtLL2.contains(currentSymbolType) {
 		d.ReportMissingToken(recognizer)
@@ -619,7 +619,7 @@ func (d *DefaultErrorStrategy) GetErrorRecoverySet(recognizer Parser) *IntervalS
 	for ctx != nil && ctx.GetInvokingState() >= 0 {
 		// compute what follows who invoked us
 		invokingState := atn.states[ctx.GetInvokingState()]
-		rt := invokingState.GetTransitions()[0]
+		rt := atnTransitions(invokingState)[0]
 		follow := atn.NextTokens(rt.(*RuleTransition).followState, nil)
 		recoverSet.addSet(follow)
 		ctx = ctx.GetParent().(ParserRuleContext)

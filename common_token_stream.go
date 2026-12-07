@@ -32,6 +32,8 @@ type CommonTokenStream struct {
 
 	// Concurrent readers may retain the backing array returned by GetAllTokens.
 	tokensExposed atomic.Bool
+	// Both slice APIs allow token replacement, so use the live tokens after exposure.
+	tokensAliased atomic.Bool
 
 	// index into [tokens] of the current token (next token to consume).
 	// tokens[p] should be LT(1). It is set to -1 when the stream is first
@@ -46,8 +48,17 @@ type CommonTokenStream struct {
 
 	// tokens contains all tokens fetched from the token source. The list is considered a
 	// complete view of the input once fetchedEOF is set to true.
-	tokens []Token
+	tokens          []Token
+	tokenTypes      []int32
+	defaultChannels []uint8
+	estimatedTokens int
 }
+
+const (
+	customToken uint8 = iota
+	defaultChannelToken
+	offChannelToken
+)
 
 // NewCommonTokenStream creates a new CommonTokenStream instance using the supplied lexer to produce
 // tokens and will pull tokens from the given lexer channel.
@@ -65,6 +76,7 @@ func NewCommonTokenStream(lexer Lexer, channel int) *CommonTokenStream {
 // determines the lifetime of the tokens themselves.
 func (c *CommonTokenStream) GetAllTokens() []Token {
 	c.tokensExposed.Store(true)
+	c.tokensAliased.Store(true)
 	return c.tokens
 }
 
@@ -72,6 +84,7 @@ func (c *CommonTokenStream) GetAllTokens() []Token {
 // The caller must finish using the slice before Reset or SetTokenSource so the
 // stream can reuse its backing array.
 func (c *CommonTokenStream) BorrowTokens() []Token {
+	c.tokensAliased.Store(true)
 	return c.tokens
 }
 
@@ -90,6 +103,13 @@ func (c *CommonTokenStream) Reset() {
 const maxRetainedTokensCap = 16384
 
 func (c *CommonTokenStream) resetTokens() {
+	c.tokensAliased.Store(false)
+	c.estimatedTokens = 0
+	if cap(c.tokenTypes) > maxRetainedTokensCap || cap(c.defaultChannels) > maxRetainedTokensCap {
+		c.tokenTypes, c.defaultChannels = nil, nil
+	} else {
+		c.tokenTypes, c.defaultChannels = c.tokenTypes[:0], c.defaultChannels[:0]
+	}
 	if c.tokensExposed.Swap(false) {
 		if len(c.tokens) > maxRetainedTokensCap {
 			c.tokens = nil
@@ -119,6 +139,10 @@ func (c *CommonTokenStream) Get(index int) Token {
 
 func (c *CommonTokenStream) Consume() {
 	c.lazyInit()
+	c.consumeCurrent()
+}
+
+func (c *CommonTokenStream) consumeCurrent() {
 	if c.fetchedEOF && c.index == len(c.tokens)-1 {
 		panic("cannot consume EOF")
 	}
@@ -141,6 +165,9 @@ func (c *CommonTokenStream) fetch(n int) int {
 	if c.fetchedEOF {
 		return 0
 	}
+	if len(c.tokens) == 0 && n > 0 {
+		c.reserveTokens()
+	}
 
 	for i := 0; i < n; i++ {
 		t := c.tokenSource.NextToken()
@@ -148,7 +175,17 @@ func (c *CommonTokenStream) fetch(n int) int {
 		t.SetTokenIndex(len(c.tokens))
 		c.tokens = append(c.tokens, t)
 
-		if t.GetTokenType() == TokenEOF {
+		ttype := t.GetTokenType()
+		channel := customToken
+		if token, ok := t.(*CommonToken); ok && ttype == int(int32(ttype)) {
+			channel = offChannelToken
+			if token.channel == TokenDefaultChannel {
+				channel = defaultChannelToken
+			}
+		}
+		c.tokenTypes = append(c.tokenTypes, int32(ttype))
+		c.defaultChannels = append(c.defaultChannels, channel)
+		if ttype == TokenEOF {
 			c.fetchedEOF = true
 
 			return i + 1
@@ -156,6 +193,25 @@ func (c *CommonTokenStream) fetch(n int) int {
 	}
 
 	return n
+}
+
+func (c *CommonTokenStream) reserveTokens() {
+	capacity := 0
+	if input := c.tokenSource.GetInputStream(); input != nil {
+		if size := input.Size(); size >= 0 {
+			c.estimatedTokens = size / 5
+			capacity = min(max(c.estimatedTokens, 64), maxRetainedTokensCap)
+		}
+	}
+	if cap(c.tokens) < capacity {
+		c.tokens = make([]Token, 0, capacity)
+	}
+	if cap(c.tokenTypes) < capacity {
+		c.tokenTypes = make([]int32, 0, capacity)
+	}
+	if cap(c.defaultChannels) < capacity {
+		c.defaultChannels = make([]uint8, 0, capacity)
+	}
 }
 
 // GetTokens gets all tokens from start to stop inclusive.
@@ -188,7 +244,21 @@ func (c *CommonTokenStream) GetTokens(start int, stop int, types *IntervalSet) [
 }
 
 func (c *CommonTokenStream) LA(i int) int {
+	c.lazyInit()
+	if i == 1 {
+		return c.tokenTypeAt(c.index)
+	}
+	if i > 1 {
+		return c.tokenTypeAt(c.lookaheadIndex(i))
+	}
 	return c.LT(i).GetTokenType()
+}
+
+func (c *CommonTokenStream) tokenTypeAt(i int) int {
+	if uint(i) < uint(len(c.defaultChannels)) && len(c.defaultChannels) == len(c.tokens) && !c.tokensAliased.Load() && c.defaultChannels[i] != customToken {
+		return int(c.tokenTypes[i])
+	}
+	return c.tokens[i].GetTokenType()
 }
 
 func (c *CommonTokenStream) lazyInit() {
@@ -217,6 +287,28 @@ func (c *CommonTokenStream) SetTokenSource(tokenSource TokenSource) {
 // starting index. Returns i if tokens[i] is on channel. Returns -1 if there are
 // no tokens on channel between 'i' and [TokenEOF].
 func (c *CommonTokenStream) NextTokenOnChannel(i, channel int) int {
+	if channel == TokenDefaultChannel && len(c.defaultChannels) == len(c.tokens) && !c.tokensAliased.Load() {
+		for i < len(c.tokens) || c.Sync(i) {
+			switch c.defaultChannels[i] {
+			case defaultChannelToken:
+				return i
+			case offChannelToken:
+				if c.tokenTypes[i] == TokenEOF {
+					return -1
+				}
+			default:
+				t := c.tokens[i]
+				if t.GetChannel() == channel {
+					return i
+				}
+				if t.GetTokenType() == TokenEOF {
+					return -1
+				}
+			}
+			i++
+		}
+		return -1
+	}
 	for i < len(c.tokens) || c.Sync(i) {
 		token := c.tokens[i]
 		if token.GetChannel() == channel {
@@ -424,16 +516,19 @@ func (c *CommonTokenStream) LT(k int) Token {
 	if k < 0 {
 		return c.LB(-k)
 	}
+	return c.tokens[c.lookaheadIndex(k)]
+}
 
+func (c *CommonTokenStream) lookaheadIndex(k int) int {
 	i := c.index
 	for n := 1; n < k; n++ {
 		i = c.NextTokenOnChannel(i+1, c.channel)
 		if i < 0 {
-			return c.tokens[len(c.tokens)-1]
+			return len(c.tokens) - 1
 		}
 	}
 
-	return c.tokens[i]
+	return i
 }
 
 // getNumberOfOnChannelTokens counts EOF once.

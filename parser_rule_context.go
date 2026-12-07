@@ -39,6 +39,7 @@ type BaseParserRuleContext struct {
 	start, stop Token
 	exception   RecognitionException
 	children    []Tree
+	treeArena   *parseTreeArena // set only while BaseParser dispatches a tree mutation
 }
 
 func NewBaseParserRuleContext(parent ParserRuleContext, invokingStateNumber int) *BaseParserRuleContext {
@@ -68,6 +69,7 @@ func InitBaseParserRuleContext(prc *BaseParserRuleContext, parent ParserRuleCont
 	// how we parse prc rule.
 	// /
 	prc.children = nil
+	prc.treeArena = nil
 	prc.start = nil
 	prc.stop = nil
 	// The exception that forced prc rule to return. If the rule successfully
@@ -88,6 +90,20 @@ func (prc *BaseParserRuleContext) DetachParent() {
 	prc.parentCtx = nil
 }
 
+// DetachParseState releases the parent and exception and slims the boundary
+// tokens. It applies to this node; callers can walk the tree to slim children.
+func (prc *BaseParserRuleContext) DetachParseState() {
+	prc.parentCtx = nil
+	prc.exception = nil
+	slimParseTreeToken(prc.start)
+	slimParseTreeToken(prc.stop)
+}
+
+// Slim releases this node's parse state while preserving its tree contents.
+func (prc *BaseParserRuleContext) Slim() {
+	prc.DetachParseState()
+}
+
 func (prc *BaseParserRuleContext) GetChildren() []Tree {
 	return prc.children
 }
@@ -100,6 +116,15 @@ func (prc *BaseParserRuleContext) CopyFrom(ctx *BaseParserRuleContext) {
 	prc.children = nil
 	prc.start = ctx.start
 	prc.stop = ctx.stop
+}
+
+// ResetForAlternative completes the value copy of a rule's base context into
+// a labeled alternative, preserving the same fields as CopyFrom.
+func (prc *BaseParserRuleContext) ResetForAlternative(ruleIndex int) {
+	prc.RuleIndex = ruleIndex
+	prc.children = nil
+	prc.exception = nil
+	prc.treeArena = nil
 }
 
 //go:noinline
@@ -132,12 +157,22 @@ func (prc *BaseParserRuleContext) appendChild(child Tree) {
 	if child == nil {
 		panic("Child may not be null")
 	}
-	// Keep unary rules small. Reserve space for siblings once a second child arrives.
-	if len(prc.children) == 1 && cap(prc.children) == 1 {
-		prc.children = slices.Grow(prc.children, 3)
+	if len(prc.children) == cap(prc.children) {
+		if prc.treeArena != nil && len(prc.children) <= 1 {
+			capacity := 1
+			if len(prc.children) == 1 {
+				capacity = 4
+			}
+			prc.children = prc.treeArena.growChildren(prc.children, capacity)
+		} else if len(prc.children) == 1 {
+			// Keep unary rules small and reserve room once a sibling arrives.
+			prc.children = slices.Grow(prc.children, 3)
+		}
 	}
 	prc.children = append(prc.children, child)
 }
+
+func (prc *BaseParserRuleContext) baseTreeContext() *BaseParserRuleContext { return prc }
 
 //go:noinline
 func (prc *BaseParserRuleContext) AddChild(child RuleContext) RuleContext {
@@ -156,7 +191,11 @@ func (prc *BaseParserRuleContext) RemoveLastChild() {
 
 //go:noinline
 func (prc *BaseParserRuleContext) AddTokenNode(token Token) *TerminalNodeImpl {
-
+	if prc.treeArena != nil {
+		node := prc.treeArena.terminal(prc, token)
+		prc.appendChild(node)
+		return node
+	}
 	node := NewTerminalNodeImpl(token)
 	prc.appendChild(node)
 	node.parentCtx = prc

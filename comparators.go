@@ -105,14 +105,14 @@ func (c *ATNAltConfigComparator[T]) Equals2(o1, o2 *ATNConfig) bool {
 	}
 
 	return o1.GetState().GetStateNumber() == o2.GetState().GetStateNumber() &&
-		o1.GetContext().Equals(o2.GetContext())
+		o1.contextEquals(o2)
 }
 
 // Hash1 is custom hash implementation for ATNConfigs specifically for configLookup
 func (c *ATNAltConfigComparator[T]) Hash1(o *ATNConfig) int {
 	h := murmurInit(7)
 	h = murmurUpdate(h, o.GetState().GetStateNumber())
-	h = murmurUpdate(h, o.GetContext().Hash())
+	h = murmurUpdate(h, o.contextHash())
 	return murmurFinish(h, 2)
 }
 

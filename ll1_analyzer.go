@@ -35,14 +35,14 @@ func (la *LL1Analyzer) getDecisionLookahead(s ATNState) []*IntervalSet {
 	if s == nil {
 		return nil
 	}
-	count := len(s.GetTransitions())
+	count := len(atnTransitions(s))
 	look := make([]*IntervalSet, count)
 	for alt := 0; alt < count; alt++ {
 
 		look[alt] = NewIntervalSet()
 		// TODO: This is one of the reasons that ATNConfigs are allocated and freed all the time - fix this tomorrow jim!
 		lookBusy := NewJStore[*ATNConfig, Comparator[*ATNConfig]](aConfEqInst, ClosureBusyCollection, "LL1Analyzer.getDecisionLookahead for lookBusy")
-		la.look1(s.GetTransitions()[alt].getTarget(), nil, BasePredictionContextEMPTY, look[alt], lookBusy, NewBitSet(), false, false)
+		la.look1(atnTransitions(s)[alt].getTarget(), nil, BasePredictionContextEMPTY, look[alt], lookBusy, NewBitSet(), false, false)
 
 		// Wipe out lookahead for la alternative if we found nothing,
 		// or we had a predicate when we !seeThruPreds
@@ -170,10 +170,10 @@ func (la *LL1Analyzer) look1(s, stopState ATNState, ctx *PredictionContext, look
 		}
 	}
 
-	n := len(s.GetTransitions())
+	n := len(atnTransitions(s))
 
 	for i := 0; i < n; i++ {
-		t := s.GetTransitions()[i]
+		t := atnTransitions(s)[i]
 
 		if t1, ok := t.(*RuleTransition); ok {
 			if calledRuleStack.contains(t1.getTarget().GetRuleIndex()) {

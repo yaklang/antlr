@@ -26,7 +26,14 @@ func (p *PredPrediction) String() string {
 // The slots have a fixed length once published. Writers hold the ATN edge lock
 // when replacing a table or updating a slot.
 type dfaEdgeTable struct {
-	slots []atomic.Pointer[DFAState]
+	slots   []atomic.Pointer[DFAState]
+	compact []dfaCompactEdge
+	size    int
+}
+
+type dfaCompactEdge struct {
+	target *DFAState
+	idx    int32
 }
 
 // DFAState represents a set of possible [ATN] configurations. As Aho, Sethi,
@@ -52,14 +59,20 @@ type dfaEdgeTable struct {
 // different [ATN] contexts (with same or different alts) meaning that state was
 // reached via a different set of rule invocations.
 type DFAState struct {
-	stateNumber int
-	configs     *ATNConfigSet
+	stateNumber   int
+	configs       *ATNConfigSet
+	parserConfigs dfaParserConfigSpan
+	lexerConfigs  *dfaLexerConfigs
+	configHash    int
+	cacheRevision uint64
 
 	// edges elements point to the target of the symbol. Shift up by 1 so (-1)
 	// Token.EOF maps to the first element.
 	edges atomic.Pointer[dfaEdgeTable]
 
 	isAcceptState bool
+	// Seeded accept leaves retain the count to reproduce GetAltSet without configs.
+	seedAcceptCount uint32
 
 	// prediction is the 'ttype' we match or alt we predict if the state is 'accept'.
 	// Set to ATN.INVALID_ALT_NUMBER when predicates != nil or
@@ -100,10 +113,37 @@ func NewDFAState(stateNumber int, configs *ATNConfigSet) *DFAState {
 // GetAltSet gets the set of all alts mentioned by all ATN configurations in d.
 func (d *DFAState) GetAltSet() []int {
 	var alts []int
+	if d.seedAcceptCount != 0 {
+		alts = make([]int, d.seedAcceptCount)
+		for i := range alts {
+			alts[i] = d.prediction
+		}
+		return alts
+	}
 
+	if span := d.parserConfigs; span.store != nil {
+		if span.length == 0 {
+			return nil
+		}
+		alts = make([]int, span.length)
+		for i, config := range span.configs() {
+			alts[i] = int(config.alt)
+		}
+		return alts
+	}
+	if span := d.lexerConfigs; span != nil {
+		if len(span.configs) == 0 {
+			return nil
+		}
+		alts = make([]int, len(span.configs))
+		for i, config := range span.configs {
+			alts[i] = int(config.alt)
+		}
+		return alts
+	}
 	if d.configs != nil {
-		for _, c := range d.configs.configs {
-			alts = append(alts, c.GetAlt())
+		for i := range d.configs.configs {
+			alts = append(alts, d.configs.configAt(i).GetAlt())
 		}
 	}
 
@@ -123,6 +163,9 @@ func (d *DFAState) numEdges() int {
 	if tbl == nil {
 		return 0
 	}
+	if tbl.compact != nil {
+		return tbl.size
+	}
 	return len(tbl.slots)
 }
 
@@ -131,6 +174,26 @@ func (d *DFAState) getExistingEdge(i int) *DFAState {
 }
 
 func (tbl *dfaEdgeTable) get(i int) *DFAState {
+	if tbl == nil || i < 0 {
+		return nil
+	}
+	if tbl.compact == nil {
+		if i < len(tbl.slots) {
+			return tbl.slots[i].Load()
+		}
+		return nil
+	}
+	if i < tbl.size {
+		for _, edge := range tbl.compact {
+			if int(edge.idx) == i {
+				return edge.target
+			}
+		}
+	}
+	return nil
+}
+
+func (tbl *dfaEdgeTable) getDense(i int) *DFAState {
 	if tbl == nil || uint(i) >= uint(len(tbl.slots)) {
 		return nil
 	}
@@ -138,11 +201,7 @@ func (tbl *dfaEdgeTable) get(i int) *DFAState {
 }
 
 func (d *DFAState) getIthEdge(i int) *DFAState {
-	tbl := d.edges.Load()
-	if tbl == nil {
-		return nil
-	}
-	return tbl.slots[i].Load()
+	return d.getExistingEdge(i)
 }
 
 func (d *DFAState) initEdges(n int) {
@@ -151,8 +210,16 @@ func (d *DFAState) initEdges(n int) {
 
 func (d *DFAState) growEdgesTo(minLen int) {
 	old := d.edges.Load()
-	if old != nil && len(old.slots) >= minLen {
-		return
+	if old != nil {
+		if old.compact != nil {
+			if minLen > old.size {
+				d.edges.Store(&dfaEdgeTable{compact: old.compact, size: minLen})
+			}
+			return
+		}
+		if len(old.slots) >= minLen {
+			return
+		}
 	}
 	// Grow geometrically so filling consecutive precedence levels takes linear total work.
 	if old != nil {
@@ -170,7 +237,69 @@ func (d *DFAState) growEdgesTo(minLen int) {
 }
 
 func (d *DFAState) setIthEdge(i int, edge *DFAState) {
-	d.edges.Load().slots[i].Store(edge)
+	tbl := d.edges.Load()
+	if tbl.compact != nil {
+		d.setParserEdge(i, edge, tbl.size)
+		return
+	}
+	tbl.slots[i].Store(edge)
+}
+
+// setParserEdge is called with edgeMu held. Readers only see fully initialized
+// compact snapshots or dense tables whose slots can be updated atomically.
+func (d *DFAState) setParserEdge(i int, target *DFAState, size int) {
+	old := d.edges.Load()
+	if old != nil && old.compact == nil {
+		old.slots[i].Store(target)
+		return
+	}
+	var edges []dfaCompactEdge
+	if old != nil {
+		edges = old.compact
+	}
+	pos := 0
+	for pos < len(edges) && int(edges[pos].idx) < i {
+		pos++
+	}
+	exists := pos < len(edges) && int(edges[pos].idx) == i
+	if exists && edges[pos].target == target {
+		return
+	}
+	if !exists && (len(edges) == 8 || i > 1<<31-1) {
+		table := &dfaEdgeTable{slots: make([]atomic.Pointer[DFAState], size)}
+		for _, edge := range edges {
+			table.slots[edge.idx].Store(edge.target)
+		}
+		table.slots[i].Store(target)
+		d.edges.Store(table)
+		return
+	}
+	n := len(edges)
+	if !exists {
+		if target == nil {
+			return
+		}
+		n++
+	} else if target == nil {
+		n--
+	}
+	capacity := max(2, cap(edges))
+	if n > capacity {
+		capacity *= 2
+	}
+	compact := make([]dfaCompactEdge, n, capacity)
+	copy(compact, edges[:pos])
+	if target == nil {
+		copy(compact[pos:], edges[pos+1:])
+	} else {
+		compact[pos] = dfaCompactEdge{target: target, idx: int32(i)}
+		if exists {
+			copy(compact[pos+1:], edges[pos+1:])
+		} else {
+			copy(compact[pos+1:], edges[pos:])
+		}
+	}
+	d.edges.Store(&dfaEdgeTable{compact: compact, size: size})
 }
 
 func (d *DFAState) setPrediction(v int) {
@@ -187,12 +316,19 @@ func (d *DFAState) String() string {
 		}
 	}
 
-	return fmt.Sprintf("%d:%s%s", d.stateNumber, fmt.Sprint(d.configs), s)
+	return fmt.Sprintf("%d:%s%s", d.stateNumber, fmt.Sprint(d.configSet()), s)
 }
 
 func (d *DFAState) Hash() int {
+	if d.configs == nil {
+		return hashDFAConfigs(d.configHash)
+	}
+	return hashDFAConfigs(d.configs.Hash())
+}
+
+func hashDFAConfigs(configsHash int) int {
 	h := murmurInit(7)
-	h = murmurUpdate(h, d.configs.Hash())
+	h = murmurUpdate(h, configsHash)
 	return murmurFinish(h, 1)
 }
 
@@ -212,5 +348,10 @@ func (d *DFAState) Equals(o Collectable[*DFAState]) bool {
 		return true
 	}
 
-	return d.configs.Equals(o.(*DFAState).configs)
+	other := o.(*DFAState)
+	if d.seedAcceptCount != 0 || other.seedAcceptCount != 0 {
+		// Elided configurations cannot establish exact public config equality.
+		return false
+	}
+	return d.configSet().Equals(other.configSet())
 }
