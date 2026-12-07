@@ -30,6 +30,9 @@ func TestFlatATNEpsilonChainsPreserveObjectGraph(t *testing.T) {
 	if edges[1].arg2 != int32(loopA.GetStateNumber()) || flat.flatStates[loopA.GetStateNumber()].flags&flatEpsilonCycle == 0 {
 		t.Fatal("epsilon cycle was not detected")
 	}
+	if count := ATNTransitionCount(start); count != 2 || atn.flat.Load() != flat {
+		t.Fatalf("counting %d transitions changed the flat ATN", count)
+	}
 	if original := start.GetTransitions()[0].getTarget(); original != first || atn.flat.Load() != nil {
 		t.Fatal("exposing mutable transitions must preserve the original graph and invalidate its snapshot")
 	}

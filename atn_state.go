@@ -114,6 +114,10 @@ func (as *BaseATNState) GetTransitions() []Transition {
 
 func (as *BaseATNState) atnTransitions() []Transition { return as.transitions }
 
+// ATNTransitionCount returns the number of outgoing transitions without
+// exposing the mutable transition slice or invalidating the flat ATN.
+func ATNTransitionCount(state ATNState) int { return len(atnTransitions(state)) }
+
 func atnTransitions(state ATNState) []Transition {
 	if atn := state.GetATN(); atn != nil && atn.flat.Load() != nil {
 		// Only the built-in deserialized states participate in the snapshot.
