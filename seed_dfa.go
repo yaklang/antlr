@@ -2,13 +2,15 @@ package antlr
 
 import (
 	"fmt"
+	"slices"
 	"sync/atomic"
 )
 
 const (
 	seedAccept = 1 << (iota + 3)
 	seedConflict
-	seedStateFlags = dfaFullContext | dfaDipsOuter | seedAccept | seedConflict
+	seedPredicated
+	seedStateFlags = dfaFullContext | dfaHasSemantics | dfaDipsOuter | seedAccept | seedConflict | seedPredicated
 )
 
 type seedDFA struct {
@@ -17,14 +19,23 @@ type seedDFA struct {
 	starts          []seedEdge
 	states          []seedState
 	configs         []simConfig
+	predictions     []seedPrediction
 	edges           []seedEdge
 }
 
 type seedState struct {
-	prediction, configCount, edgeCount int
-	altCount                           uint32
-	leafHash                           int32
-	flags                              uint8
+	prediction, configCount, edgeCount, predicateCount int
+	altCount                                           uint32
+	leafHash                                           int32
+	flags                                              uint8
+}
+
+func (s seedState) elidesConfigs() bool {
+	return s.flags&(seedAccept|seedConflict|seedPredicated) == seedAccept
+}
+
+type seedPrediction struct {
+	alt, semantic int
 }
 
 type seedEdge struct {
@@ -37,12 +48,13 @@ type seedContext struct {
 	states  []int32
 }
 
-// ExportSeedDFA snapshots populated parser decisions with no semantic
+// ExportSeedDFA snapshots populated parser decisions, including symbolic
 // predicates. States reference the cache generation that owns their contexts,
 // so exporting still works after cache.Clear.
 func ExportSeedDFA(serializedATN []int32, dfas []*DFA, cache *PredictionContextCache) ([]byte, error) {
 	var atn *ATN
 	contexts := seedContextIndex{ids: make(map[pcID]pcID)}
+	semantics := seedSemanticIndex{ids: make(map[int][]uint16)}
 	var decisions []seedDFA
 	for i, dfa := range dfas {
 		if dfa == nil || dfa.atnStartState == nil {
@@ -52,7 +64,7 @@ func ExportSeedDFA(serializedATN []int32, dfas []*DFA, cache *PredictionContextC
 		if owner == nil || owner.grammarType != ATNTypeParser {
 			continue
 		}
-		decision := snapshotSeedDFA(i, dfa, owner, &contexts)
+		decision := snapshotSeedDFA(i, dfa, owner, &contexts, &semantics)
 		if decision == nil {
 			continue
 		}
@@ -63,10 +75,13 @@ func ExportSeedDFA(serializedATN []int32, dfas []*DFA, cache *PredictionContextC
 		atn = owner
 		decisions = append(decisions, *decision)
 	}
-	return encodeSeedDFA(serializedATN, contexts.nodes, decisions), nil
+	if semantics.overflow {
+		return nil, fmt.Errorf("seed DFA: too many symbolic semantic contexts")
+	}
+	return encodeSeedDFA(serializedATN, contexts.nodes, semantics.nodes, decisions), nil
 }
 
-func snapshotSeedDFA(index int, dfa *DFA, atn *ATN, contexts *seedContextIndex) *seedDFA {
+func snapshotSeedDFA(index int, dfa *DFA, atn *ATN, contexts *seedContextIndex, semantics *seedSemanticIndex) *seedDFA {
 	dfa.statesMu.RLock()
 	defer dfa.statesMu.RUnlock()
 	root := dfa.getS0()
@@ -81,8 +96,7 @@ func snapshotSeedDFA(index int, dfa *DFA, atn *ATN, contexts *seedContextIndex) 
 			continue
 		}
 		span := state.parserConfigs
-		if state.predicates != nil || state.hasSemanticContext() ||
-			(state.seedAcceptCount == 0 && (span.store == nil || span.store.atn != atn || span.length == 0)) {
+		if state.seedAcceptCount == 0 && (span.store == nil || span.store.atn != atn || span.length == 0) {
 			return nil
 		}
 		ids[state] = -1
@@ -119,7 +133,14 @@ func snapshotSeedDFA(index int, dfa *DFA, atn *ATN, contexts *seedContextIndex) 
 		if state.requiresFullContext {
 			column.flags |= seedConflict
 		}
-		if state.isAcceptState && !state.requiresFullContext {
+		if len(state.predicates) != 0 {
+			column.flags |= seedPredicated
+			column.predicateCount = len(state.predicates)
+			for _, pred := range state.predicates {
+				out.predictions = append(out.predictions, seedPrediction{pred.alt, int(semantics.add(pred.pred))})
+			}
+		}
+		if column.elidesConfigs() {
 			column.altCount = span.length
 			if state.seedAcceptCount != 0 {
 				column.altCount = state.seedAcceptCount
@@ -129,6 +150,7 @@ func snapshotSeedDFA(index int, dfa *DFA, atn *ATN, contexts *seedContextIndex) 
 			column.configCount = int(span.length)
 			for _, config := range span.configs() {
 				config.ctxID = contexts.add(span.contexts, config.ctxID)
+				config.semID = semantics.add(atn.simSemantics.get(config.semID))
 				out.configs = append(out.configs, config)
 			}
 			end := len(out.edges)
@@ -195,7 +217,7 @@ func (c *seedContextIndex) addLocal(local pcID) pcID {
 // installed any decisions. An empty seed or an ATN fingerprint mismatch is a
 // cache miss. Malformed data leaves the DFA table and context cache untouched.
 func ImportSeedDFA(serializedATN []int32, dfas []*DFA, cache *PredictionContextCache, data []byte) (bool, error) {
-	contexts, decisions, err := decodeSeedDFA(serializedATN, data, len(dfas))
+	contexts, semantics, decisions, err := decodeSeedDFA(serializedATN, data, len(dfas))
 	if err != nil || len(decisions) == 0 {
 		return false, err
 	}
@@ -238,18 +260,25 @@ func ImportSeedDFA(serializedATN []int32, dfas []*DFA, cache *PredictionContextC
 		}
 	}
 	var store *pcStore
+	var semanticIDs []uint16
 	installed := false
 	for _, seed := range decisions {
 		dfa := dfas[seed.index]
 		dfa.statesMu.Lock()
 		if dfa.stateCount() == 0 && dfa.getPrecedenceDfa() == seed.precedence {
 			if store == nil {
+				var ok bool
+				semanticIDs, ok = atn.simSemantics.internSeed(semantics)
+				if !ok {
+					dfa.statesMu.Unlock()
+					return false, fmt.Errorf("seed DFA: too many symbolic semantic contexts")
+				}
 				store = new(pcStore)
 				if cache != nil && len(contexts) != 0 {
 					store = cache.scalarStore()
 				}
 			}
-			installSeedDFA(dfa, seed, atn, &arena, local, store)
+			installSeedDFA(dfa, seed, atn, &arena, local, store, semanticIDs)
 			installed = true
 		}
 		dfa.statesMu.Unlock()
@@ -271,15 +300,16 @@ func validSeedDecision(seed seedDFA, atn *ATN) bool {
 		return false
 	}
 	nalts := len(atnTransitions(atn.getDecisionState(seed.index)))
-	configOffset, edgeOffset := 0, 0
+	configOffset, edgeOffset, predicateOffset := 0, 0, 0
 	for _, state := range seed.states {
 		accept := state.flags&seedAccept != 0
 		conflict := state.flags&seedConflict != 0
-		if (state.prediction > 0) != accept || state.prediction > nalts ||
-			(conflict && !accept) || (accept && state.edgeCount != 0) {
+		predicated := state.flags&seedPredicated != 0
+		if (state.prediction > 0) != (accept && !predicated) || state.prediction > nalts ||
+			((conflict || predicated) && !accept) || (accept && state.edgeCount != 0) {
 			return false
 		}
-		if accept && !conflict {
+		if state.elidesConfigs() {
 			if state.configCount != 0 || state.altCount == 0 || uint64(state.altCount) > uint64(len(atn.states))*uint64(nalts) {
 				return false
 			}
@@ -287,19 +317,39 @@ func validSeedDecision(seed seedDFA, atn *ATN) bool {
 			return false
 		}
 		configs := seed.configs[configOffset : configOffset+state.configCount]
-		minAlt, multiple := 0, false
+		minAlt, multiple, semantic := 0, false, false
 		for _, config := range configs {
 			if !seedATNState(atn, config.state) || config.alt == 0 || int(config.alt) > nalts {
 				return false
 			}
 			alt := int(config.alt)
+			semantic = semantic || config.semID != 0
 			multiple = multiple || (minAlt != 0 && alt != minAlt)
 			if minAlt == 0 || alt < minAlt {
 				minAlt = alt
 			}
 		}
-		if conflict && (!multiple || minAlt != state.prediction) {
+		if !state.elidesConfigs() && semantic != (state.flags&dfaHasSemantics != 0) {
 			return false
+		}
+		if conflict && (!multiple || (!predicated && minAlt != state.prediction)) {
+			return false
+		}
+		if predicated {
+			if !semantic || state.predicateCount == 0 || (!conflict && (multiple || state.predicateCount != 1)) {
+				return false
+			}
+			previousAlt, hasPredicate := 0, false
+			for _, pred := range seed.predictions[predicateOffset : predicateOffset+state.predicateCount] {
+				if pred.alt <= previousAlt || pred.alt > nalts || !slices.ContainsFunc(configs, func(c simConfig) bool { return int(c.alt) == pred.alt }) {
+					return false
+				}
+				previousAlt = pred.alt
+				hasPredicate = hasPredicate || pred.semantic != 0
+			}
+			if !hasPredicate {
+				return false
+			}
 		}
 		for _, edge := range seed.edges[edgeOffset : edgeOffset+state.edgeCount] {
 			if edge.index > atn.maxTokenType+1 {
@@ -308,6 +358,7 @@ func validSeedDecision(seed seedDFA, atn *ATN) bool {
 		}
 		configOffset += state.configCount
 		edgeOffset += state.edgeCount
+		predicateOffset += state.predicateCount
 	}
 	return true
 }
@@ -321,11 +372,11 @@ func remapSeedContext(ids []pcID, id pcID) pcID {
 
 // The caller holds statesMu. Publish the start only after all state spans
 // and edge tables are initialized, so predictors can continue lock-free.
-func installSeedDFA(dfa *DFA, seed seedDFA, atn *ATN, arena *pcArena, ids []pcID, contexts *pcStore) {
+func installSeedDFA(dfa *DFA, seed seedDFA, atn *ATN, arena *pcArena, ids []pcID, contexts *pcStore, semanticIDs []uint16) {
 	states := make([]*DFAState, len(seed.states))
 	storage := &dfaConfigStore{atn: atn}
 	dfa.parserStorage = storage
-	configOffset := 0
+	configOffset, predicateOffset := 0, 0
 	contexts.mu.Lock()
 	for i, column := range seed.states {
 		state := &DFAState{
@@ -333,7 +384,7 @@ func installSeedDFA(dfa *DFA, seed seedDFA, atn *ATN, arena *pcArena, ids []pcID
 			requiresFullContext: column.flags&seedConflict != 0, seedAcceptCount: column.altCount,
 		}
 		span := &state.parserConfigs
-		span.flags = column.flags & (dfaFullContext | dfaDipsOuter)
+		span.flags = column.flags & (dfaFullContext | dfaHasSemantics | dfaDipsOuter)
 		if column.altCount != 0 {
 			span.uniqueAlt = uint16(column.prediction)
 			state.configHash = int(uint32(column.leafHash))
@@ -343,14 +394,28 @@ func installSeedDFA(dfa *DFA, seed seedDFA, atn *ATN, arena *pcArena, ids []pcID
 			out := storage.reserve(span, len(configs))
 			span.contexts = contexts
 			for j := range configs {
-				configs[j].ctxID = remapSeedContext(ids, configs[j].ctxID)
-				out[j] = configs[j]
-				out[j].ctxID = arena.publishShared(contexts, configs[j].ctxID)
+				config := &configs[j]
+				config.ctxID = remapSeedContext(ids, config.ctxID)
+				config.semID = semanticIDs[config.semID]
+				out[j] = *config
+				out[j].ctxID = arena.publishShared(contexts, config.ctxID)
 			}
 			set := simConfigSet{configs: configs}
 			state.configHash = set.hash(atn, arena)
 			if state.requiresFullContext {
 				span.conflictingAlts = set.alts()
+			} else if state.isAcceptState {
+				span.uniqueAlt = configs[0].alt
+			}
+		}
+		if column.predicateCount != 0 {
+			predictions := seed.predictions[predicateOffset : predicateOffset+column.predicateCount]
+			predicateOffset += column.predicateCount
+			values := make([]PredPrediction, len(predictions))
+			state.predicates = make([]*PredPrediction, len(predictions))
+			for j, pred := range predictions {
+				values[j] = PredPrediction{alt: pred.alt, pred: atn.simSemantics.get(semanticIDs[pred.semantic])}
+				state.predicates[j] = &values[j]
 			}
 		}
 		dfa.appendScalarState(state)

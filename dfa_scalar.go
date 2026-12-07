@@ -118,6 +118,7 @@ func (d *DFAState) configSet() *ATNConfigSet {
 	if d.seedAcceptCount != 0 {
 		return &ATNConfigSet{cachedHash: d.configHash, hashCached: true, readOnly: true,
 			uniqueAlt: d.prediction, fullCtx: d.parserConfigs.flags&dfaFullContext != 0,
+			hasSemanticContext:   d.parserConfigs.flags&dfaHasSemantics != 0,
 			dipsIntoOuterContext: d.parserConfigs.flags&dfaDipsOuter != 0}
 	}
 	return nil

@@ -56,6 +56,8 @@ type simSemantics struct {
 	byHash  map[int][]uint16
 }
 
+const maxSimSemantics = 1<<16 - 1
+
 func (s *simSemantics) intern(ctx SemanticContext) uint16 {
 	if ctx == SemanticContextNone {
 		return 0
@@ -63,12 +65,23 @@ func (s *simSemantics) intern(ctx SemanticContext) uint16 {
 	hash := ctx.Hash()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.internLocked(ctx, hash)
+}
+
+func (s *simSemantics) lookup(ctx SemanticContext, hash int) uint16 {
 	for _, id := range s.byHash[hash] {
 		if ctx.Equals(s.get(id)) {
 			return id
 		}
 	}
-	if s.entries.length >= 1<<16-1 {
+	return 0
+}
+
+func (s *simSemantics) internLocked(ctx SemanticContext, hash int) uint16 {
+	if id := s.lookup(ctx, hash); id != 0 {
+		return id
+	}
+	if s.entries.length >= maxSimSemantics {
 		panic("ANTLR simulation semantic context exceeds uint16")
 	}
 	id := uint16(s.entries.append(ctx) + 1)

@@ -118,6 +118,15 @@ func (prc *BaseParserRuleContext) CopyFrom(ctx *BaseParserRuleContext) {
 	prc.stop = ctx.stop
 }
 
+// ResetForAlternative completes the value copy of a rule's base context into
+// a labeled alternative, preserving the same fields as CopyFrom.
+func (prc *BaseParserRuleContext) ResetForAlternative(ruleIndex int) {
+	prc.RuleIndex = ruleIndex
+	prc.children = nil
+	prc.exception = nil
+	prc.treeArena = nil
+}
+
 //go:noinline
 func (prc *BaseParserRuleContext) GetText() string {
 	switch len(prc.children) {

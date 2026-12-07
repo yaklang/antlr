@@ -84,7 +84,7 @@ func TestSeedDFARegularAndPrecedence(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			nodes, decisions, err := decodeSeedDFA(seedTestATNData, data, 1)
+			nodes, _, decisions, err := decodeSeedDFA(seedTestATNData, data, 1)
 			if err != nil || len(decisions) != 1 {
 				t.Fatalf("decode returned %d decisions, %v", len(decisions), err)
 			}
@@ -204,6 +204,92 @@ func TestSeedDFAFullContext(t *testing.T) {
 	}
 }
 
+type seedPredicateParser struct {
+	*BaseParser
+	allow   bool
+	context RuleContext
+}
+
+func (p *seedPredicateParser) Sempred(ctx RuleContext, rule, pred int) bool {
+	if rule != 0 || pred != 0 {
+		return false
+	}
+	p.context = ctx
+	return p.allow
+}
+
+func TestSeedDFASymbolicPredicates(t *testing.T) {
+	for _, test := range []struct {
+		name                     string
+		secondToken, rejectedAlt int
+	}{
+		{"unique", 2, ATNInvalidAltNumber},
+		{"conflict", 1, 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			build := func() (*seedPredicateParser, *DFA) {
+				atn, dfa := decisionProfileTestATN(test.secondToken)
+				entry, guarded, alternate := NewBasicState(), NewBasicState(), NewBasicState()
+				perfAddStates(atn, entry, guarded, alternate)
+				first := atn.states[1]
+				dfa.atnStartState.GetTransitions()[0] = NewEpsilonTransition(entry, -1)
+				entry.AddTransition(NewPredicateTransition(guarded, 0, 0, true), -1)
+				guarded.AddTransition(NewPrecedencePredicateTransition(first, 2), -1)
+				entry.AddTransition(NewPredicateTransition(alternate, 0, 1, false), -1)
+				alternate.AddTransition(NewEpsilonTransition(first, -1), -1)
+				base := seedTestParser(atn, dfa, nil, PredictionModeSLL)
+				p := &seedPredicateParser{BaseParser: base, allow: true}
+				base.Interpreter = NewParserATNSimulator(p, atn, []*DFA{dfa}, nil)
+				base.Interpreter.SetPredictionMode(PredictionModeSLL)
+				return p, dfa
+			}
+			trainer, warm := build()
+			if got := seedTestPredict(trainer.BaseParser, 0, 1); got != 1 {
+				t.Fatalf("warm alt = %d, error %v", got, trainer.GetError())
+			}
+			data, err := ExportSeedDFA(seedTestATNData, []*DFA{warm}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			parser, imported := build()
+			// Force imported IDs to differ from the IDs in the training ATN.
+			parser.GetATN().simSemantics.intern(NewPredicate(0, 8, true))
+			if ok, err := ImportSeedDFA(seedTestATNData, []*DFA{imported}, nil, data); !ok || err != nil {
+				t.Fatalf("import returned %v, %v", ok, err)
+			}
+			root := imported.getS0()
+			accept := root.getExistingEdge(2)
+			if accept.prediction != ATNInvalidAltNumber || accept.seedAcceptCount != 0 || accept.parserConfigs.length == 0 ||
+				len(accept.predicates) == 0 || !root.hasSemanticContext() {
+				t.Fatal("import lost predicate expressions or configurations")
+			}
+			if _, ok := accept.predicates[0].pred.(*OR); !ok {
+				t.Fatalf("expected an OR of the two paths, got %v", accept.predicates[0].pred)
+			}
+			roundTrip, err := ExportSeedDFA(seedTestATNData, []*DFA{imported}, nil)
+			if err != nil || !bytes.Equal(data, roundTrip) {
+				t.Fatalf("re-export changed the seed, error %v", err)
+			}
+			for _, mode := range []int{PredictionModeSLL, PredictionModeLL} {
+				parser.Interpreter.SetPredictionMode(mode)
+				parser.allow = true
+				if got := seedTestPredict(parser.BaseParser, 0, 1); got != 1 || parser.context == nil {
+					t.Fatalf("mode %d: accepted alt = %d, error %v", mode, got, parser.GetError())
+				}
+				if got := seedTestPredict(parser.BaseParser, 3, 1); got != test.rejectedAlt {
+					t.Fatalf("mode %d: precedence rejection alt = %d, want %d", mode, got, test.rejectedAlt)
+				}
+				parser.SetError(nil)
+				parser.allow = false
+				if got := seedTestPredict(parser.BaseParser, 0, 1); got != test.rejectedAlt {
+					t.Fatalf("mode %d: predicate rejection alt = %d, want %d", mode, got, test.rejectedAlt)
+				}
+				parser.SetError(nil)
+			}
+		})
+	}
+}
+
 func TestSeedDFAOrderIndependentOfWarmup(t *testing.T) {
 	build := func(tokens []int) []byte {
 		atn, dfa := seedTestATN(true)
@@ -243,7 +329,7 @@ func TestSeedDFAElidesLeafOnlyContexts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	nodes, _, err := decodeSeedDFA(seedTestATNData, data, 1)
+	nodes, _, _, err := decodeSeedDFA(seedTestATNData, data, 1)
 	if err != nil || slices.ContainsFunc(nodes, func(n seedContext) bool { return slices.Contains(n.states, 0) }) {
 		t.Fatalf("export retained a leaf-only context, error %v", err)
 	}
@@ -290,12 +376,12 @@ func TestSeedDFASkipAndReject(t *testing.T) {
 	}
 
 	// Recompute the checksum to exercise validation after decode.
-	contexts, decisions, err := decodeSeedDFA(seedTestATNData, data, 1)
+	contexts, _, decisions, err := decodeSeedDFA(seedTestATNData, data, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	decisions[0].edges[0].index = atn.maxTokenType + 2
-	invalid := encodeSeedDFA(seedTestATNData, contexts, decisions)
+	invalid := encodeSeedDFA(seedTestATNData, contexts, nil, decisions)
 	if ok, err := ImportSeedDFA(seedTestATNData, table, cache, invalid); ok || err == nil || cold.Len() != 0 {
 		t.Fatalf("invalid edge returned %v, %v", ok, err)
 	}
@@ -309,21 +395,6 @@ func TestSeedDFASkipAndReject(t *testing.T) {
 	root := cold.getS0()
 	if ok, err := ImportSeedDFA(seedTestATNData, table, cache, data); ok || err != nil || cold.getS0() != root {
 		t.Fatalf("seed overwrote warm decision: %v, %v", ok, err)
-	}
-	for _, mark := range []func(*DFAState){
-		func(s *DFAState) { s.predicates = []*PredPrediction{} },
-		func(s *DFAState) { s.parserConfigs.flags |= dfaHasSemantics },
-	} {
-		mark(warm.getS0())
-		skipped, err := ExportSeedDFA(seedTestATNData, []*DFA{warm}, cache)
-		if err != nil {
-			t.Fatal(err)
-		}
-		empty := NewDFA(warm.atnStartState, 0)
-		if ok, err := ImportSeedDFA(seedTestATNData, []*DFA{empty}, cache, skipped); ok || err != nil || empty.Len() != 0 {
-			t.Fatalf("predicate-bearing decision was exported: %v, %v", ok, err)
-		}
-		warm.getS0().predicates = nil
 	}
 }
 

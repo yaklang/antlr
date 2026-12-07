@@ -92,6 +92,39 @@ func TestParserFastEntrypointsPreserveCustomStrategy(t *testing.T) {
 	}
 }
 
+type arenaBailStrategy struct {
+	*DefaultErrorStrategy
+	checks, syncs, matches int
+}
+
+func (s *arenaBailStrategy) BailsOnSyntaxError() bool { s.checks++; return true }
+func (s *arenaBailStrategy) Sync(Parser)              { s.syncs++ }
+func (s *arenaBailStrategy) ReportMatch(Parser)       { s.matches++ }
+
+func TestParserCachesBailStrategy(t *testing.T) {
+	stream := NewCommonTokenStream(&sliceStubLexer{BaseLexer: NewBaseLexer(NewASCIIInputStream("abc"))}, TokenDefaultChannel)
+	p := NewBaseParser(stream)
+	ctx := NewBaseParserRuleContext(nil, -1)
+	p.EnterRule(ctx, 0, 0)
+	strategy := &arenaBailStrategy{DefaultErrorStrategy: NewDefaultErrorStrategy()}
+	p.SetErrorHandler(strategy)
+	p.SyncParser(p)
+	if p.SyncLA1For(p) != 1 || p.Match(1).GetTokenType() != 1 || ctx.GetToken(1, 0) == nil ||
+		strategy.checks != 1 || strategy.syncs != 0 || strategy.matches != 0 {
+		t.Fatal("successful bail prediction or match took the recovery path")
+	}
+	p.SetError(NewParseCancellationException())
+	if p.SyncLA1For(p) != TokenInvalidType || p.Match(2).GetTokenType() != 2 || strategy.matches != 1 {
+		t.Fatal("a pending bail error bypassed the normal match path")
+	}
+	p.SetError(nil)
+	recovering := &arenaTestStrategy{DefaultErrorStrategy: NewDefaultErrorStrategy()}
+	p.SetErrorHandler(recovering)
+	if p.SyncLA1For(p) != TokenInvalidType || recovering.syncs != 1 {
+		t.Fatal("replacing a bail strategy did not restore synchronization")
+	}
+}
+
 func TestScalarTokenStreamPreservesWritableViews(t *testing.T) {
 	newLexer := func() *sliceStubLexer {
 		return &sliceStubLexer{BaseLexer: NewBaseLexer(NewASCIIInputStream(strings.Repeat("x", 500)))}

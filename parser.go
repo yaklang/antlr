@@ -40,9 +40,11 @@ type BaseParser struct {
 
 	input           TokenStream
 	errHandler      ErrorStrategy
+	bailsOnError    bool
 	precedenceStack IntStack
 	ctx             ParserRuleContext
 	treeArena       parseTreeArena
+	ruleEntries     map[int]ParserRuleContext
 
 	tracer         *TraceListener
 	parseListeners []ParseTreeListener
@@ -64,7 +66,7 @@ func NewBaseParser(input TokenStream) *BaseParser {
 
 	// The error handling strategy for the parser. The default value is a new
 	// instance of {@link DefaultErrorStrategy}.
-	p.errHandler = NewDefaultErrorStrategy()
+	p.SetErrorHandler(NewDefaultErrorStrategy())
 	p.precedenceStack = make([]int, 0)
 	p.precedenceStack.Push(0)
 
@@ -105,6 +107,7 @@ var bypassAltsAtnCache = make(map[string]int)
 
 // reset the parser's state//
 func (p *BaseParser) reset() {
+	clear(p.ruleEntries)
 	if p.input != nil {
 		p.input.Seek(0)
 	}
@@ -126,6 +129,16 @@ func (p *BaseParser) GetErrorHandler() ErrorStrategy {
 
 func (p *BaseParser) SetErrorHandler(e ErrorStrategy) {
 	p.errHandler = e
+	switch strategy := e.(type) {
+	case *BailErrorStrategy:
+		p.bailsOnError = true
+	case interface{ BailsOnSyntaxError() bool }:
+		// A bail strategy skips Sync and has no successful-match work before
+		// the first error. Cache this capability for the lifetime of the handler.
+		p.bailsOnError = strategy.BailsOnSyntaxError()
+	default:
+		p.bailsOnError = false
+	}
 }
 
 // Match current input symbol against {@code ttype}. If the symbol type
@@ -153,17 +166,14 @@ func (p *BaseParser) Match(ttype int) Token {
 		t = input.tokens[input.index]
 		currentType = input.tokenTypeAt(input.index)
 		if currentType == ttype && len(p.parseListeners) == 0 {
-			// Only these implementations guarantee ReportMatch won't change
-			// the input or call back into the parser.
-			var strategy *DefaultErrorStrategy
-			switch handler := p.errHandler.(type) {
-			case *DefaultErrorStrategy:
-				strategy = handler
-			case *BailErrorStrategy:
-				strategy = handler.DefaultErrorStrategy
+			fast := p.bailsOnError && !p.HasError()
+			if !fast {
+				if strategy, ok := p.errHandler.(*DefaultErrorStrategy); ok && !strategy.InErrorRecoveryMode(p) {
+					strategy.ReportMatch(p)
+					fast = true
+				}
 			}
-			if strategy != nil && !strategy.InErrorRecoveryMode(p) {
-				strategy.ReportMatch(p)
+			if fast {
 				if currentType != TokenEOF {
 					input.consumeCurrent()
 				}
@@ -202,16 +212,29 @@ func (p *BaseParser) MatchFast(ttype int) Token { return p.Match(ttype) }
 // SyncLA1 synchronizes error recovery and returns the next token type.
 // It returns TokenInvalidType if synchronization leaves a parser error.
 func (p *BaseParser) SyncLA1() int {
-	if _, ok := p.errHandler.(*BailErrorStrategy); ok && p.GetError() == nil {
+	return p.SyncLA1For(p)
+}
+
+// SyncLA1For synchronizes and reads the next token type, passing the generated
+// recognizer to custom error strategies.
+func (p *BaseParser) SyncLA1For(recognizer Parser) int {
+	if p.bailsOnError && !p.HasError() {
 		if input, ok := p.input.(*CommonTokenStream); ok {
 			return input.LA(1)
 		}
 	}
-	p.errHandler.Sync(p)
+	p.SyncParser(recognizer)
 	if p.HasError() {
 		return TokenInvalidType
 	}
 	return p.input.LA(1)
+}
+
+// SyncParser synchronizes without reading the token stream a second time.
+func (p *BaseParser) SyncParser(recognizer Parser) {
+	if !p.bailsOnError {
+		p.errHandler.Sync(recognizer)
+	}
 }
 
 // Match current input symbol as a wildcard. If the symbol type Matches
@@ -259,6 +282,30 @@ func (p *BaseParser) GetParseListeners() []ParseTreeListener {
 		return make([]ParseTreeListener, 0)
 	}
 	return p.parseListeners
+}
+
+// EnableRuleEntryContextReuse lets generated parsers recycle a temporary rule
+// context after replacing it with a labeled alternative. Enable this only
+// when token sources, error callbacks and predicates do not retain the entry
+// context. Parse listeners always receive a fresh entry context.
+func (p *BaseParser) EnableRuleEntryContextReuse() {
+	p.ruleEntries = make(map[int]ParserRuleContext)
+}
+
+// TakeRuleEntryContext returns an available entry context and whether reuse
+// is enabled for this rule invocation.
+func (p *BaseParser) TakeRuleEntryContext(rule int) (ParserRuleContext, bool) {
+	if p.ruleEntries == nil || len(p.parseListeners) != 0 {
+		return nil, false
+	}
+	ctx := p.ruleEntries[rule]
+	delete(p.ruleEntries, rule)
+	return ctx, true
+}
+
+// RecycleRuleEntryContext saves an entry context once it has left the tree.
+func (p *BaseParser) RecycleRuleEntryContext(ctx ParserRuleContext) {
+	p.ruleEntries[ctx.GetRuleIndex()] = ctx
 }
 
 // AddParseListener registers listener to receive events during the parsing process.
@@ -539,6 +586,7 @@ func (p *BaseParser) ExitRule() {
 	} else {
 		p.ctx = nil
 		p.treeArena = parseTreeArena{}
+		clear(p.ruleEntries)
 	}
 }
 
@@ -620,6 +668,7 @@ func (p *BaseParser) UnrollRecursionContexts(parentCtx ParserRuleContext) {
 	}
 	if parentCtx == nil {
 		p.treeArena = parseTreeArena{}
+		clear(p.ruleEntries)
 	}
 }
 
