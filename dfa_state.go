@@ -59,8 +59,12 @@ type dfaCompactEdge struct {
 // different [ATN] contexts (with same or different alts) meaning that state was
 // reached via a different set of rule invocations.
 type DFAState struct {
-	stateNumber int
-	configs     *ATNConfigSet
+	stateNumber   int
+	configs       *ATNConfigSet
+	parserConfigs dfaParserConfigSpan
+	lexerConfigs  *dfaLexerConfigs
+	configHash    int
+	cacheRevision uint64
 
 	// edges elements point to the target of the symbol. Shift up by 1 so (-1)
 	// Token.EOF maps to the first element.
@@ -108,6 +112,26 @@ func NewDFAState(stateNumber int, configs *ATNConfigSet) *DFAState {
 func (d *DFAState) GetAltSet() []int {
 	var alts []int
 
+	if span := d.parserConfigs; span.store != nil {
+		if span.length == 0 {
+			return nil
+		}
+		alts = make([]int, span.length)
+		for i, config := range span.configs() {
+			alts[i] = int(config.alt)
+		}
+		return alts
+	}
+	if span := d.lexerConfigs; span != nil {
+		if len(span.configs) == 0 {
+			return nil
+		}
+		alts = make([]int, len(span.configs))
+		for i, config := range span.configs {
+			alts[i] = int(config.alt)
+		}
+		return alts
+	}
 	if d.configs != nil {
 		for i := range d.configs.configs {
 			alts = append(alts, d.configs.configAt(i).GetAlt())
@@ -283,10 +307,13 @@ func (d *DFAState) String() string {
 		}
 	}
 
-	return fmt.Sprintf("%d:%s%s", d.stateNumber, fmt.Sprint(d.configs), s)
+	return fmt.Sprintf("%d:%s%s", d.stateNumber, fmt.Sprint(d.configSet()), s)
 }
 
 func (d *DFAState) Hash() int {
+	if d.configs == nil {
+		return hashDFAConfigs(d.configHash)
+	}
 	return hashDFAConfigs(d.configs.Hash())
 }
 
@@ -312,5 +339,5 @@ func (d *DFAState) Equals(o Collectable[*DFAState]) bool {
 		return true
 	}
 
-	return d.configs.Equals(o.(*DFAState).configs)
+	return d.configSet().Equals(o.(*DFAState).configSet())
 }

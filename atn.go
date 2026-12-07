@@ -4,6 +4,8 @@
 
 package antlr
 
+import "sync/atomic"
+
 // ATNInvalidAltNumber is used to represent an ALT number that has yet to be calculated or
 // which is invalid for a particular struct such as [*antlr.BaseRuleContext]
 var ATNInvalidAltNumber int
@@ -52,7 +54,9 @@ type ATN struct {
 
 	// ATNStates is a list of all states in the ATN, ordered by state number.
 	//
-	states []ATNState
+	states       []ATNState
+	flat         atomic.Pointer[flatATN]
+	simSemantics simSemantics
 
 	mu      Mutex
 	stateMu RWMutex
@@ -164,7 +168,7 @@ func (a *ATN) getExpectedTokens(stateNumber int, ctx RuleContext) *IntervalSet {
 
 	for ctx != nil && ctx.GetInvokingState() >= 0 && following.contains(TokenEpsilon) {
 		invokingState := a.states[ctx.GetInvokingState()]
-		rt := invokingState.GetTransitions()[0]
+		rt := atnTransitions(invokingState)[0]
 
 		following = a.NextTokens(rt.(*RuleTransition).followState, nil)
 		expected.addSet(following)

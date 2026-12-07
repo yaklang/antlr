@@ -15,7 +15,7 @@ type llDecisionEntry struct {
 
 func (p *ParserATNSimulator) canCacheLLDecision(dfa *DFA, state *DFAState) bool {
 	return p.predictionMode == PredictionModeLL &&
-		!dfa.getPrecedenceDfa() && !state.configs.hasSemanticContext && state.predicates == nil &&
+		!dfa.getPrecedenceDfa() && !state.hasSemanticContext() && state.predicates == nil &&
 		dfa.decision >= 0 && dfa.decision <= 1<<16-1 && state.stateNumber >= 0 && state.stateNumber <= 1<<31-1
 }
 

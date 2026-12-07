@@ -667,15 +667,15 @@ func PredictionModegetSingleViableAlt(altsets []*BitSet) int {
 	return result
 }
 
-func (p *ParserATNSimulator) hasSLLConflictTerminatingPrediction(mode int, configs *ATNConfigSet) bool {
-	if PredictionModeallConfigsInRuleStopStates(configs) {
+func (p *ParserATNSimulator) hasSLLConflictTerminatingPrediction(mode int, configs *simConfigSet) bool {
+	if p.allRuleStops(configs) {
 		return true
 	}
 	if mode == PredictionModeSLL && configs.hasSemanticContext {
 		dup := p.allocTransientConfigSet(false, configs, nil)
 		for _, cfg := range configs.configs {
-			cfg.semanticContext = SemanticContextNone
-			dup.addConfigValue(cfg, nil)
+			cfg.semID = 0
+			dup.add(cfg, &p.scratch.pcArena)
 		}
 		configs = dup
 	}
@@ -687,19 +687,19 @@ func (p *ParserATNSimulator) hasSLLConflictTerminatingPrediction(mode int, confi
 	return !single
 }
 
-func (p *ParserATNSimulator) resolveToSingleViableAlt(configs *ATNConfigSet) int {
+func (p *ParserATNSimulator) resolveToSingleViableAlt(configs *simConfigSet) int {
 	alt, _, _ := p.altSubsetSummary(configs, false)
 	return alt
 }
 
 // altSubsetSummary groups configs by (state, context), or just by state.
 // Returns the common minimum, and whether single-alt and multi-alt groups exist.
-func (p *ParserATNSimulator) altSubsetSummary(configs *ATNConfigSet, stateOnly bool) (int, bool, bool) {
+func (p *ParserATNSimulator) altSubsetSummary(configs *simConfigSet, stateOnly bool) (int, bool, bool) {
 	var small [16]altSubsetEntry
 	if len(configs.configs) <= len(small) {
 		n := 0
 		for _, cfg := range configs.configs {
-			state, id := cfg.state.GetStateNumber(), cfg.ctxID
+			state, id := int(cfg.state), cfg.ctxID
 			if stateOnly {
 				id = pcNilID
 			}
@@ -708,10 +708,10 @@ func (p *ParserATNSimulator) altSubsetSummary(configs *ATNConfigSet, stateOnly b
 				i++
 			}
 			if i == n {
-				small[i] = altSubsetEntry{stateNum: state, ctxID: id, minAlt: cfg.alt}
+				small[i] = altSubsetEntry{stateNum: state, ctxID: id, minAlt: int(cfg.alt)}
 				n++
 			} else {
-				small[i].addAlt(cfg.alt)
+				small[i].addAlt(int(cfg.alt))
 			}
 		}
 		summary := altSubsetResult{}
@@ -734,19 +734,19 @@ func (p *ParserATNSimulator) altSubsetSummary(configs *ATNConfigSet, stateOnly b
 	table.indices = table.indices[:0]
 	mask := uint32(len(table.slots) - 1)
 	for _, cfg := range configs.configs {
-		state, id := cfg.state.GetStateNumber(), cfg.ctxID
+		state, id := int(cfg.state), cfg.ctxID
 		if stateOnly {
 			id = pcNilID
 		}
 		for i := pcMix(uint32(state)*31+id) & mask; ; i = (i + 1) & mask {
 			entry := &table.slots[i]
 			if entry.gen != table.gen {
-				*entry = altSubsetEntry{stateNum: state, ctxID: id, minAlt: cfg.alt, gen: table.gen}
+				*entry = altSubsetEntry{stateNum: state, ctxID: id, minAlt: int(cfg.alt), gen: table.gen}
 				table.indices = append(table.indices, int(i))
 				break
 			}
 			if entry.stateNum == state && entry.ctxID == id {
-				entry.addAlt(cfg.alt)
+				entry.addAlt(int(cfg.alt))
 				break
 			}
 		}

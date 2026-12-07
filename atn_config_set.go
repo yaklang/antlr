@@ -30,7 +30,6 @@ type ATNConfigSet struct {
 	configsBuf [atnConfigInlineSliceCap]ATNConfig
 
 	lookup []atnConfigLookupSlot
-	arena  *pcArena
 
 	// Public Add retains the caller's configuration identity. Runtime callers
 	// insert values directly and leave this map nil.
@@ -139,34 +138,6 @@ func (b *ATNConfigSet) rebuildLookup(newCap int) {
 	b.lookup = lookup
 }
 
-func (b *ATNConfigSet) resetForReuse(fullCtx bool, arena *pcArena) {
-	b.clearScratch()
-	b.cachedHash = -1
-	b.hashCached = false
-	b.conflictingAlts = nil
-	b.dipsIntoOuterContext = false
-	b.hasSemanticContext = false
-	b.readOnly = false
-	b.ordered = false
-	b.uniqueAlt = 0
-	b.fullCtx = fullCtx
-	b.arena = arena
-}
-
-func (b *ATNConfigSet) clearScratch() {
-	clear(b.configs)
-	if cap(b.configs) > 16384 || b.configs == nil {
-		b.configs = b.configsBuf[:0]
-	} else {
-		b.configs = b.configs[:0]
-	}
-	if cap(b.lookup) > 32768 {
-		b.lookup = nil
-	} else {
-		b.lookup = b.lookup[:0]
-	}
-}
-
 func (b *ATNConfigSet) configAt(i int) *ATNConfig {
 	if b.aliases != nil {
 		if config := b.aliases[i]; config != nil {
@@ -174,34 +145,6 @@ func (b *ATNConfigSet) configAt(i int) *ATNConfig {
 		}
 	}
 	return &b.configs[i]
-}
-
-func (b *ATNConfigSet) cloneSet(shared *PredictionContextCache) *ATNConfigSet {
-	out := &ATNConfigSet{
-		cachedHash:           b.cachedHash,
-		hashCached:           b.hashCached,
-		dipsIntoOuterContext: b.dipsIntoOuterContext,
-		fullCtx:              b.fullCtx,
-		hasSemanticContext:   b.hasSemanticContext,
-		readOnly:             b.readOnly,
-		ordered:              b.ordered,
-		uniqueAlt:            b.uniqueAlt,
-		conflictingAlts:      b.conflictingAlts,
-	}
-	n := len(b.configs)
-	if n <= len(out.configsBuf) {
-		out.configs = out.configsBuf[:n:n]
-	} else {
-		out.configs = make([]ATNConfig, n)
-	}
-	for i := range b.configs {
-		cfg := *b.configAt(i)
-		if cfg.contextArena != nil {
-			cfg.SetContext(cfg.contextArena.exportContext(cfg.ctxID, shared))
-		}
-		out.configs[i] = cfg
-	}
-	return out
 }
 
 func (b *ATNConfigSet) lookupIndex(target *ATNConfig) (existingIdx int, hv uint32, emptySlot int) {
@@ -256,10 +199,6 @@ func (b *ATNConfigSet) addConfigValue(config ATNConfig, mergeCache *JPCMap2) boo
 	if b.readOnly {
 		panic("set is read-only")
 	}
-	if b.arena != nil && config.contextArena != b.arena {
-		config.setContextID(b.arena, config.contextID(b.arena))
-	}
-
 	if config.semanticContext != SemanticContextNone {
 		b.hasSemanticContext = true
 	}
@@ -270,11 +209,7 @@ func (b *ATNConfigSet) addConfigValue(config ATNConfig, mergeCache *JPCMap2) boo
 	existingIdx, hv, emptySlot := b.lookupIndex(&config)
 	if existingIdx >= 0 {
 		existing := b.configAt(existingIdx)
-		if b.arena != nil {
-			existing.ctxID = b.arena.merge(existing.ctxID, config.ctxID, !b.fullCtx)
-		} else {
-			existing.SetContext(merge(existing.GetContext(), config.GetContext(), !b.fullCtx, mergeCache))
-		}
+		existing.SetContext(merge(existing.GetContext(), config.GetContext(), !b.fullCtx, mergeCache))
 		existing.reachesIntoOuterContext = max(existing.reachesIntoOuterContext, config.reachesIntoOuterContext)
 		existing.precedenceFilterSuppressed = existing.precedenceFilterSuppressed || config.precedenceFilterSuppressed
 		return true
@@ -347,14 +282,6 @@ func (b *ATNConfigSet) OptimizeConfigs(interpreter *BaseATNSimulator) {
 	var shared *PredictionContextCache
 	if interpreter != nil {
 		shared = interpreter.sharedContextCache
-	}
-	if b.arena != nil {
-		for i := range b.configs {
-			config := &b.configs[i]
-			config.SetContext(b.arena.exportContext(config.ctxID, shared))
-		}
-		b.arena = nil
-		return
 	}
 	if shared == nil || len(b.configs) == 0 {
 		return

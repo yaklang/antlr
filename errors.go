@@ -212,7 +212,7 @@ func NewFailedPredicateException(recognizer Parser, predicate string, message st
 	f.BaseRecognitionException = NewBaseRecognitionException(f.formatMessage(predicate, message), recognizer, recognizer.GetInputStream(), recognizer.GetParserRuleContext())
 
 	s := recognizer.GetInterpreter().atn.states[recognizer.GetState()]
-	trans := s.GetTransitions()[0]
+	trans := atnTransitions(s)[0]
 	if trans2, ok := trans.(*PredicateTransition); ok {
 		f.ruleIndex = trans2.ruleIndex
 		f.predicateIndex = trans2.predIndex

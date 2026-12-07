@@ -30,6 +30,11 @@ type pcArena struct {
 	slots        []pcID
 	merges       pcMergeCache
 
+	shared        *pcStore
+	sharedImports map[pcID]pcID
+	sharedIDs     []pcID
+	sharedArrays  []pcID
+
 	// Pointer bridges are separate from the scalar node, intern, and merge pools.
 	imports map[*PredictionContext]pcID
 	exports map[pcID]pcExportedContext
@@ -41,17 +46,19 @@ type pcExportedContext struct {
 	revision uint64
 }
 
-// trimForPool keeps the buffers used by small parses. The active parser can
-// still reuse larger buffers across its arena generations.
+// trimForPool bounds the one retained scalar workspace. An unusually large
+// prediction may grow beyond these limits while it runs.
 func (a *pcArena) trimForPool() {
-	a.singletons = resetArenaSlice(a.singletons, 8192)
-	a.arrays = resetArenaSlice(a.arrays, 4096)
-	a.arrayParents = resetArenaSlice(a.arrayParents, 16384)
-	a.arrayStates = resetArenaSlice(a.arrayStates, 16384)
-	if len(a.slots) > 16384 {
+	a.singletons = resetArenaSlice(a.singletons, 131072)
+	a.arrays = resetArenaSlice(a.arrays, 65536)
+	a.arrayParents = resetArenaSlice(a.arrayParents, 262144)
+	a.arrayStates = resetArenaSlice(a.arrayStates, 262144)
+	a.sharedIDs = resetArenaSlice(a.sharedIDs, 131072)
+	a.sharedArrays = resetArenaSlice(a.sharedArrays, 65536)
+	if len(a.slots) > 262144 {
 		a.slots = nil
 	}
-	if len(a.merges.slots) > 16384 {
+	if len(a.merges.slots) > 262144 {
 		a.merges.slots = nil
 	}
 	// Map bucket capacity can stay large even after a generation reset.
@@ -59,8 +66,25 @@ func (a *pcArena) trimForPool() {
 	a.exports = nil
 }
 
+func (a *pcArena) trimForVictimPool() {
+	a.singletons = resetArenaSlice(a.singletons, 8192)
+	a.arrays = resetArenaSlice(a.arrays, 4096)
+	a.arrayParents = resetArenaSlice(a.arrayParents, 16384)
+	a.arrayStates = resetArenaSlice(a.arrayStates, 16384)
+	a.sharedIDs = nil
+	a.sharedArrays = nil
+	a.sharedImports = nil
+	if len(a.slots) > 16384 {
+		a.slots = nil
+	}
+	if len(a.merges.slots) > 16384 {
+		a.merges.slots = nil
+	}
+}
+
 // reset invalidates every context ID and reports whether the generation wrapped.
 func (a *pcArena) reset() bool {
+	a.resetShared(nil)
 	a.gen++
 	wrapped := a.gen == 0
 	if wrapped {
@@ -88,6 +112,105 @@ func (a *pcArena) reset() bool {
 	}
 	clear(a.exports)
 	return wrapped
+}
+
+func (a *pcArena) resetShared(store *pcStore) {
+	a.shared = store
+	if len(a.sharedImports) > 32768 {
+		a.sharedImports = nil
+	}
+	clear(a.sharedImports)
+	a.sharedIDs = a.sharedIDs[:0]
+	a.sharedArrays = a.sharedArrays[:0]
+}
+
+func (a *pcArena) importShared(store *pcStore, id pcID) pcID {
+	if id == pcEmptyID || id == pcNilID {
+		return id
+	}
+	if a.shared != store {
+		a.resetShared(store)
+	}
+	if local := a.sharedImports[id]; local != pcEmptyID {
+		return local
+	}
+	var local pcID
+	if id&pcArrayBit == 0 {
+		node := store.singletons.get(id - 1)
+		local = a.internSingleton(a.importShared(store, node.parent), node.returnState)
+	} else {
+		node := store.arrays.get(id &^ pcArrayBit)
+		var parentBuf [16]pcID
+		var stateBuf [16]int32
+		parents, states := parentBuf[:], stateBuf[:]
+		if node.length > uint32(len(parents)) {
+			parents, states = make([]pcID, node.length), make([]int32, node.length)
+		}
+		for i := uint32(0); i < node.length; i++ {
+			e := store.entries.get(node.offset + i)
+			parents[i], states[i] = a.importShared(store, e.parent), e.state
+		}
+		local = a.array(parents[:node.length], states[:node.length])
+	}
+	a.rememberShared(local, id)
+	return local
+}
+
+func (a *pcArena) rememberShared(local, shared pcID) {
+	if a.sharedImports == nil {
+		a.sharedImports = make(map[pcID]pcID)
+	}
+	a.sharedImports[shared] = local
+	if local&pcArrayBit == 0 {
+		i := int(local - 1)
+		if i >= len(a.sharedIDs) {
+			a.sharedIDs = append(a.sharedIDs, make([]pcID, i+1-len(a.sharedIDs))...)
+		}
+		a.sharedIDs[i] = shared
+	} else {
+		i := int(local &^ pcArrayBit)
+		if i >= len(a.sharedArrays) {
+			a.sharedArrays = append(a.sharedArrays, make([]pcID, i+1-len(a.sharedArrays))...)
+		}
+		a.sharedArrays[i] = shared
+	}
+}
+
+// publishShared runs with store.mu held, allowing an entire DFA state to
+// intern its context graph in one critical section.
+func (a *pcArena) publishShared(store *pcStore, id pcID) pcID {
+	if id == pcEmptyID || id == pcNilID {
+		return id
+	}
+	if a.shared != store {
+		a.resetShared(store)
+	}
+	var shared pcID
+	if id&pcArrayBit == 0 {
+		i := int(id - 1)
+		if i < len(a.sharedIDs) && a.sharedIDs[i] != pcEmptyID {
+			return a.sharedIDs[i]
+		}
+		node := a.singletons[i]
+		shared = store.singleton(a.publishShared(store, node.parent), node.returnState, node.hash)
+	} else {
+		i := int(id &^ pcArrayBit)
+		if i < len(a.sharedArrays) && a.sharedArrays[i] != pcEmptyID {
+			return a.sharedArrays[i]
+		}
+		node := a.arrays[i]
+		var buf [16]pcID
+		parents := buf[:]
+		if node.length > uint32(len(parents)) {
+			parents = make([]pcID, node.length)
+		}
+		for j := uint32(0); j < node.length; j++ {
+			parents[j] = a.publishShared(store, a.arrayParents[node.offset+j])
+		}
+		shared = store.array(parents[:node.length], a.arrayStates[node.offset:node.offset+node.length], node.hash)
+	}
+	a.rememberShared(id, shared)
+	return shared
 }
 
 func resetArenaSlice[T any](buf []T, maxCap int) []T {

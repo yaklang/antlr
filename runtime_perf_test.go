@@ -633,9 +633,15 @@ func TestParserDFASparsePromotionAndAllocations(t *testing.T) {
 			t.Fatalf("edge %d lost its canonical target", i)
 		}
 	}
-	if dfa.Len() != 3 || target.configs.configs[0].contextArena != nil ||
-		target.configs.configs[0].GetContext() == nil || cache.length() == 0 {
-		t.Fatal("shared configs did not retain a materialized canonical context")
+	if dfa.Len() != 3 || target.configs != nil || target.parserConfigs.contexts != cache.scalar.Load() ||
+		cache.length() != 0 {
+		t.Fatal("shared configs did not retain their contexts in the scalar cache")
+	}
+	materialized := target.configSet()
+	if materialized.configs[0].GetContext() == nil ||
+		hashDFAConfigs(materialized.hashCodeConfigs()) != target.Hash() ||
+		target.GetAltSet()[0] != 1 {
+		t.Fatal("DFA inspection did not recover the public configuration")
 	}
 	if n := testing.AllocsPerRun(100, func() { sim.AdaptivePredict(parser, stream, 0, ParserRuleContextEmpty) }); n != 0 {
 		t.Fatalf("warm SLL prediction allocated %.2f objects per call", n)
@@ -684,33 +690,34 @@ func TestParseTreeSlimPreservesTextAndSpans(t *testing.T) {
 }
 
 func TestDetachCachesTrimsParserScratch(t *testing.T) {
+	parserSimScratchSpare.Swap(nil)
 	simulator := NewParserATNSimulator(nil, nil, nil, nil)
 	scratch := &parserSimScratch{
 		closureBusy:      closureBusyTable{slots: make([]closureBusyEntry, 8192)},
 		altSubsetScratch: altSubsetTable{slots: make([]altSubsetEntry, 8192)},
 		pcArena: pcArena{
-			singletons:   make([]pcSingletonNode, 16384),
+			singletons:   make([]pcSingletonNode, 65536),
 			arrays:       make([]pcArrayNode, 4096),
-			arrayParents: make([]pcID, 32768),
+			arrayParents: make([]pcID, 131072),
 			arrayStates:  make([]int32, 32768),
-			slots:        make([]pcID, 32768),
+			slots:        make([]pcID, 131072),
 		},
 	}
-	scratch.pcArena.merges.slots = make([]pcMergeEntry, 32768)
+	scratch.pcArena.merges.slots = make([]pcMergeEntry, 131072)
 	simulator.scratch = scratch
 	simulator.resetContextArena()
-	if cap(scratch.pcArena.singletons) != 16384 || len(scratch.pcArena.merges.slots) != 32768 {
+	if cap(scratch.pcArena.singletons) != 65536 || len(scratch.pcArena.merges.slots) != 131072 {
 		t.Fatal("active parses should retain large arena buffers across resets")
 	}
 	simulator.DetachCaches()
 	if simulator.scratch != nil {
 		t.Fatal("detached simulator still owns scratch")
 	}
-	if cap(scratch.pcArena.arrays) != 4096 ||
-		cap(scratch.pcArena.singletons) != 0 || cap(scratch.pcArena.arrayParents) != 0 ||
-		cap(scratch.pcArena.arrayStates) != 0 || len(scratch.pcArena.slots) != 0 ||
-		len(scratch.pcArena.merges.slots) != 0 || len(scratch.closureBusy.slots) != 0 ||
+	if parserSimScratchSpare.Load() != scratch || cap(scratch.pcArena.arrays) != 4096 ||
+		cap(scratch.pcArena.singletons) != 65536 || cap(scratch.pcArena.arrayParents) != 131072 ||
+		cap(scratch.pcArena.arrayStates) != 32768 || len(scratch.pcArena.slots) != 131072 ||
+		len(scratch.pcArena.merges.slots) != 131072 || len(scratch.closureBusy.slots) != 0 ||
 		len(scratch.altSubsetScratch.slots) != 0 {
-		t.Fatal("detached scratch did not retain only the compact buffers")
+		t.Fatal("detached scratch did not retain the bounded scalar buffers")
 	}
 }

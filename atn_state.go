@@ -90,6 +90,7 @@ func (as *BaseATNState) GetRuleIndex() int {
 }
 
 func (as *BaseATNState) SetRuleIndex(v int) {
+	as.invalidateFlat()
 	as.ruleIndex = v
 }
 func (as *BaseATNState) GetEpsilonOnlyTransitions() bool {
@@ -101,14 +102,36 @@ func (as *BaseATNState) GetATN() *ATN {
 }
 
 func (as *BaseATNState) SetATN(atn *ATN) {
+	as.invalidateFlat()
 	as.atn = atn
 }
 
 func (as *BaseATNState) GetTransitions() []Transition {
+	// Callers can edit entries of this slice directly.
+	as.invalidateFlat()
 	return as.transitions
 }
 
+func (as *BaseATNState) atnTransitions() []Transition { return as.transitions }
+
+func atnTransitions(state ATNState) []Transition {
+	if atn := state.GetATN(); atn != nil && atn.flat.Load() != nil {
+		// Only the built-in deserialized states participate in the snapshot.
+		if s, ok := state.(interface{ atnTransitions() []Transition }); ok {
+			return s.atnTransitions()
+		}
+	}
+	return state.GetTransitions()
+}
+
+func (as *BaseATNState) invalidateFlat() {
+	if as.atn != nil && as.atn.flat.Load() != nil {
+		as.atn.flat.Store(nil)
+	}
+}
+
 func (as *BaseATNState) SetTransitions(t []Transition) {
+	as.invalidateFlat()
 	as.transitions = t
 }
 
@@ -121,6 +144,7 @@ func (as *BaseATNState) GetStateNumber() int {
 }
 
 func (as *BaseATNState) SetStateNumber(stateNumber int) {
+	as.invalidateFlat()
 	as.stateNumber = stateNumber
 }
 
@@ -155,6 +179,7 @@ func (as *BaseATNState) isNonGreedyExitState() bool {
 }
 
 func (as *BaseATNState) AddTransition(trans Transition, index int) {
+	as.invalidateFlat()
 	if len(as.transitions) == 0 {
 		as.epsilonOnlyTransitions = trans.getIsEpsilon()
 	} else if as.epsilonOnlyTransitions != trans.getIsEpsilon() {

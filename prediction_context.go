@@ -364,7 +364,7 @@ func predictionContextFromRuleContext(a *ATN, outerContext RuleContext) *Predict
 	// If we have a parent, convert it to a BasePredictionContext graph
 	parent := predictionContextFromRuleContext(a, outerContext.GetParent().(RuleContext))
 	state := a.states[outerContext.GetInvokingState()]
-	transition := state.GetTransitions()[0]
+	transition := atnTransitions(state)[0]
 
 	return SingletonBasePredictionContextCreate(parent, transition.(*RuleTransition).followState.GetStateNumber())
 }

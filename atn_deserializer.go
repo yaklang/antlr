@@ -61,6 +61,7 @@ func (a *ATNDeserializer) Deserialize(data []int32) *ATN {
 		a.verifyATN(atn)
 	}
 
+	atn.buildFlatATN()
 	return atn
 
 }
